@@ -1,7 +1,8 @@
 use crate::motion::{self, Spring, Timed, EASE_EMPHASIZED, EASE_STANDARD};
-use crate::tokens::{self, InputState, LIGHT};
+use egui_skin::style::{current_slots, paint_field, paint_rounded, FieldVisual};
+use egui_skin::{Badge, Button, ButtonVariant, Card, ControlSize, Input, Intent, Kbd, Mode, SortableList, SortableRow, Tag, ThemeId};
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
+    self, Align, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId,
     Frame, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, ViewportBuilder,
     ViewportCommand,
 };
@@ -9,19 +10,42 @@ use uni_recorder::engine::{Engine, EngineCommand, EngineMode, EngineView};
 use uni_recorder::model::{Action, Bounds, MouseButton, Point, Reliability, Step, Target};
 use std::sync::Arc;
 
-const BG: Color32 = LIGHT.color.bg_subtle;
-const SURFACE: Color32 = LIGHT.color.bg_elevated;
-const SURFACE_RAISED: Color32 = LIGHT.color.bg_sunken;
-const FIELD: Color32 = LIGHT.color.bg;
-const LINE: Color32 = LIGHT.color.border;
-const LINE_STRONG: Color32 = LIGHT.color.border_strong;
-const TEXT: Color32 = LIGHT.color.fg;
-const MUTED: Color32 = LIGHT.color.fg_muted;
-const ACCENT: Color32 = LIGHT.color.brand;
-const ACCENT_INK: Color32 = LIGHT.color.on_brand;
-const CORAL: Color32 = LIGHT.color.danger;
-const OK: Color32 = LIGHT.color.success;
-const XPATH: Color32 = LIGHT.color.fg_secondary;
+thread_local! {
+    static SKIN: std::cell::Cell<Option<egui_skin::Tokens>> = const { std::cell::Cell::new(None) };
+}
+
+/// Cache the tokens egui-skin is painting with this frame so the custom
+/// drawing helpers can read them without threading a context through.
+fn remember_skin(ctx: &egui::Context) {
+    let tokens = egui_skin::painted_tokens(ctx);
+    SKIN.with(|skin| skin.set(Some(tokens)));
+}
+
+fn skin() -> egui_skin::Tokens {
+    SKIN.with(|skin| skin.get()).unwrap_or_else(|| {
+        egui_skin::all_themes()
+            .into_iter()
+            .find(|(id, mode, _)| *id == ThemeId::Shadcn && *mode == Mode::Light)
+            .map(|(_, _, tokens)| tokens)
+            .unwrap_or_else(egui_skin::Tokens::neutral_light)
+    })
+}
+
+fn c_bg() -> Color32 { skin().color.bg_subtle }
+fn c_surface() -> Color32 { skin().color.bg_elevated }
+fn c_field() -> Color32 { skin().color.bg }
+fn c_line() -> Color32 { skin().color.border }
+fn c_text() -> Color32 { skin().color.fg }
+fn c_muted() -> Color32 { skin().color.fg_muted }
+fn c_accent() -> Color32 { skin().color.brand }
+fn c_ok() -> Color32 { skin().color.success }
+fn c_xpath() -> Color32 { skin().color.fg_secondary }
+
+fn approach(current: f32, target: f32, dt: f32) -> f32 {
+    let duration = skin().motion.fast_secs().max(0.001);
+    let step = (dt / duration).clamp(0.0, 1.0);
+    current + (target - current) * step
+}
 
 const IDLE_SIZE: Vec2 = Vec2::new(440.0, 468.0);
 const REVIEW_SIZE: Vec2 = Vec2::new(860.0, 640.0);
@@ -55,14 +79,11 @@ pub struct RecorderApp {
     count_from: usize,
     count_anim: Option<Timed>,
     last_time: f64,
-    drag_from: Option<usize>,
-    row_rects: Vec<Rect>,
-    start_press: f32,
     restore_frames: u8,
     annotate_seen: bool,
     input_focus: f32,
-    note_focus: Vec<f32>,
-    note_hover: Vec<f32>,
+    preview_path: Option<String>,
+    shot_textures: std::collections::HashMap<String, egui::TextureHandle>,
 }
 
 impl RecorderApp {
@@ -83,53 +104,49 @@ impl RecorderApp {
             count_from: 0,
             count_anim: None,
             last_time: 0.0,
-            drag_from: None,
-            row_rects: Vec::new(),
-            start_press: 0.0,
             restore_frames: 0,
             annotate_seen: false,
             input_focus: 0.0,
-            note_focus: Vec::new(),
-            note_hover: Vec::new(),
+            preview_path: None,
+            shot_textures: std::collections::HashMap::new(),
         }
     }
 
     fn ensure_style(&mut self, ctx: &egui::Context) {
+        // egui-skin owns the visuals: shadcn light keeps the light gray/white
+        // surfaces, and its visuals already drop window and popup shadows.
+        egui_skin::apply_theme(ctx, ThemeId::Shadcn, Mode::Light);
+        remember_skin(ctx);
         if self.styled {
             return;
         }
         self.styled = true;
-        let mut style = (*ctx.style()).clone();
-        style.visuals.dark_mode = false;
-        style.visuals.override_text_color = Some(TEXT);
-        style.visuals.panel_fill = BG;
-        style.visuals.window_fill = SURFACE;
-        style.visuals.extreme_bg_color = FIELD;
-        style.visuals.faint_bg_color = SURFACE_RAISED;
-        style.visuals.widgets.noninteractive.bg_fill = SURFACE;
-        style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-        style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE);
-        style.visuals.widgets.inactive.bg_fill = SURFACE_RAISED;
-        style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-        style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, LINE);
-        style.visuals.widgets.inactive.corner_radius = CornerRadius::same(LIGHT.radius.md as u8);
-        style.visuals.widgets.hovered.bg_fill = LIGHT.color.brand_subtle;
-        style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT);
-        style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, LINE_STRONG);
-        style.visuals.widgets.hovered.corner_radius = CornerRadius::same(LIGHT.radius.md as u8);
-        style.visuals.widgets.active.bg_fill = LIGHT.color.bg;
-        style.visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT);
-        style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
-        style.visuals.widgets.active.corner_radius = CornerRadius::same(LIGHT.radius.md as u8);
-        style.visuals.selection.bg_fill = LIGHT.color.brand_subtle;
-        style.visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-        style.visuals.text_cursor.stroke = Stroke::new(1.4_f32, ACCENT);
-        style.visuals.window_corner_radius = CornerRadius::same(LIGHT.radius.xl as u8);
-        style.spacing.interact_size = Vec2::new(LIGHT.size.control_lg, LIGHT.size.control_sm);
-        style.spacing.item_spacing = Vec2::new(LIGHT.space.sm, LIGHT.space.sm);
-        style.spacing.button_padding = Vec2::new(LIGHT.space.md, LIGHT.space.sm);
-        style.spacing.window_margin = Margin::same(0);
-        ctx.set_style(style);
+        // shadcn paints the default button as a filled dark button. Keep the
+        // recorder's quieter secondary buttons: white fill, thin border.
+        egui_skin::install_slot_override(
+            ctx,
+            egui_skin::SlotOverride::new().button_paint(|base, tokens, visual| {
+                let mut paint = base.button_paint(tokens, visual);
+                if visual.variant == ButtonVariant::Default {
+                    paint.fill = if visual.enabled && (visual.hovered || visual.pressed) {
+                        tokens.color.bg_sunken
+                    } else {
+                        tokens.color.bg_elevated
+                    };
+                    paint.border = tokens.color.border;
+                    paint.border_width = 1.0;
+                    paint.text = if visual.enabled {
+                        tokens.color.fg
+                    } else {
+                        tokens.color.fg_muted
+                    };
+                }
+                paint
+            }),
+        );
+        ctx.style_mut(|style| {
+            style.spacing.window_margin = Margin::same(0);
+        });
     }
 
     fn sync_window(&mut self, ctx: &egui::Context, mode: EngineMode) {
@@ -157,15 +174,13 @@ impl RecorderApp {
             }
             EngineMode::Recording | EngineMode::Annotating => {
                 self.restore_frames = 0;
-                let size = ctx
-                    .input(|input| input.viewport().monitor_size)
-                    .unwrap_or(Vec2::new(1920.0, 1200.0));
+                // Keep the recording indicator in a small window that follows the
+                // pointer. A transparent window covering the whole desktop flashes
+                // on Windows, and if it stops responding it blocks every app under it.
                 ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
                 ctx.send_viewport_cmd(ViewportCommand::Resizable(false));
                 ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
-                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(0.0, 0.0)));
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
-                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
                 ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(true));
                 ctx.send_viewport_cmd(ViewportCommand::Title(
                     if mode == EngineMode::Annotating {
@@ -204,18 +219,27 @@ impl eframe::App for RecorderApp {
         match self.last_mode {
             Some(EngineMode::Recording | EngineMode::Annotating) => [0.0, 0.0, 0.0, 0.0],
             _ => {
-                let [r, g, b, _] = BG.to_normalized_gamma_f32();
+                let [r, g, b, _] = c_bg().to_normalized_gamma_f32();
                 [r, g, b, 1.0]
             }
         }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|input| input.viewport().close_requested()) {
+            std::process::exit(0);
+        }
         self.ensure_style(ctx);
         let view = self.engine.snapshot();
         let animated = true;
         ctx.request_repaint_after(std::time::Duration::from_millis(if animated { 16 } else { 50 }));
         self.sync_window(ctx, view.mode);
+        if matches!(view.mode, EngineMode::Recording | EngineMode::Annotating) {
+            exclude_own_windows_from_capture();
+        }
+        if !matches!(view.mode, EngineMode::Recording | EngineMode::Annotating) {
+            uni_recorder::highlight::hide_border();
+        }
         match view.mode {
             EngineMode::Idle => self.idle(ctx, &view),
             EngineMode::Recording | EngineMode::Annotating => self.overlay(ctx, &view),
@@ -227,16 +251,10 @@ impl eframe::App for RecorderApp {
 impl RecorderApp {
     fn idle(&mut self, ctx: &egui::Context, view: &EngineView) {
         let time = ctx.input(|input| input.time) as f32;
-        let dt = self.frame_dt(ctx);
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(BG).inner_margin(Margin::same(LIGHT.space.lg as i8)))
+            .frame(Frame::NONE.fill(c_bg()).inner_margin(Margin::same(skin().space.lg as i8)))
             .show(ctx, |ui| {
-                Frame::NONE
-                    .fill(SURFACE)
-                    .stroke(Stroke::new(1.0_f32, LINE))
-                    .corner_radius(LIGHT.radius.xl)
-                    .inner_margin(Margin::same(LIGHT.space.lg as i8))
-                    .show(ui, |ui| {
+                Card::show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let (rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
@@ -247,49 +265,51 @@ impl RecorderApp {
                                 time,
                                 Vec2::ZERO,
                             );
-                            ui.add_space(LIGHT.space.md);
+                            ui.add_space(skin().space.md);
                             ui.vertical(|ui| {
-                                ui.add_space(LIGHT.space.sm);
-                                ui.label(semibold("Uni-Recorder", LIGHT.font.xl, TEXT));
+                                ui.add_space(skin().space.sm);
+                                ui.label(semibold("Uni-Recorder", skin().font.xl, c_text()));
                                 ui.label(
                                     RichText::new("指向元素，角色跟着指针。")
-                                        .size(LIGHT.font.sm)
-                                        .color(MUTED),
+                                        .size(skin().font.sm)
+                                        .color(c_muted()),
                                 );
                             });
                         });
-                        ui.add_space(LIGHT.space.lg);
+                        ui.add_space(skin().space.lg);
                         shortcut_row(ui, &view.record_shortcut, "开始或停止录制");
-                        ui.add_space(LIGHT.space.sm);
+                        ui.add_space(skin().space.sm);
                         shortcut_row(ui, &view.annotate_shortcut, "标注指针下的元素");
-                        ui.add_space(LIGHT.space.md);
+                        ui.add_space(skin().space.md);
                         ui.label(
                             RichText::new(display_a11y(&view.a11y_status))
-                                .size(LIGHT.font.xs)
-                                .color(TEXT),
+                                .size(skin().font.xs)
+                                .color(c_text()),
                         );
-                        ui.add_space(LIGHT.space.xs);
+                        ui.add_space(skin().space.xs);
                         let voice = view
                             .voice_limitation
                             .as_deref()
                             .map(display_voice)
                             .unwrap_or_else(|| "可以使用语音备注。".into());
-                        ui.label(RichText::new(voice).size(LIGHT.font.xs).color(MUTED));
-                        ui.add_space(LIGHT.space.lg);
-                        let start = paint_primary_button(ui, "开始录制", self.start_press);
-                        let pressed = start.is_pointer_button_down_on();
-                        let press_target = if pressed { 1.0 } else { 0.0 };
-                        self.start_press = tokens::approach(self.start_press, press_target, dt);
+                        ui.label(RichText::new(voice).size(skin().font.xs).color(c_muted()));
+                        ui.add_space(skin().space.lg);
+                        let width = ui.available_width();
+                        let start = ui.add(
+                            Button::primary("开始录制")
+                                .size(ControlSize::Lg)
+                                .min_width(width),
+                        );
                         if start.clicked() {
                             self.engine.command(EngineCommand::ToggleRecord);
                         }
-                        ui.add_space(LIGHT.space.sm);
+                        ui.add_space(skin().space.sm);
                         ui.label(
                             RichText::new(display_status(&view.status))
-                                .size(LIGHT.font.xs)
-                                .color(MUTED),
+                                .size(skin().font.xs)
+                                .color(c_muted()),
                         );
-                        ui.add_space(LIGHT.space.xs);
+                        ui.add_space(skin().space.xs);
                     });
             });
     }
@@ -303,18 +323,20 @@ impl RecorderApp {
             self.shown_count = count;
             self.count_anim = Some(Timed::start(time, 0.18, EASE_EMPHASIZED));
         }
-        let pointer = screen_to_local(ctx, view.hover);
+        let pointer = screen_pos(ctx, view.hover);
         let target = view
             .hover_target
             .as_ref()
             .or(view.annotation_target.as_ref());
         let target_rect = target
             .and_then(|item| item.bounds.map(|bounds| (item, bounds)))
-            .and_then(|(item, bounds)| bounds_to_local(ctx, bounds).map(|rect| visual_bounds(rect, item)))
-            .filter(|rect| rect.width() < 560.0 && rect.height() < 240.0);
-        let screen = ctx
-            .input(|input| input.viewport().inner_rect)
-            .unwrap_or(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1200.0)));
+            .and_then(|(item, bounds)| bounds_to_screen(ctx, bounds).map(|rect| visual_bounds(rect, item)))
+            .filter(|rect| rect.width() >= 4.0 && rect.height() >= 4.0);
+        let screen = Rect::from_min_size(
+            Pos2::ZERO,
+            ctx.input(|input| input.viewport().monitor_size)
+                .unwrap_or(Vec2::new(1920.0, 1200.0)),
+        );
         let follow_target = if view.mode == EngineMode::Annotating {
             let cluster = annotation_cluster_rect(target_rect, pointer, screen, view);
             annotation_parts(cluster, annotation_chip_size(view)).0.center()
@@ -371,7 +393,7 @@ impl RecorderApp {
                 self.input_focus = 0.0;
             }
             let focus_target = if view.annotation_saved { 0.0 } else { 1.0 };
-            self.input_focus = tokens::approach(self.input_focus, focus_target, dt);
+            self.input_focus = approach(self.input_focus, focus_target, dt);
         } else {
             self.annotate_seen = false;
             self.input_focus = 0.0;
@@ -381,17 +403,31 @@ impl RecorderApp {
             .map(|anim| anim.progress(time))
             .unwrap_or(1.0);
 
+        let pad = 10.0;
+        let cluster_size = if view.mode == EngineMode::Annotating {
+            annotation_cluster_size(view)
+        } else {
+            recording_cluster_size(count)
+        };
+        let cluster_origin = if view.mode == EngineMode::Annotating {
+            Pos2::new(
+                follow.x - COMPANION * 0.5,
+                follow.y - cluster_size.y * 0.5,
+            )
+        } else {
+            Pos2::new(follow.x - COMPANION * 0.5, follow.y - COMPANION * 0.5)
+        };
+        let window_origin = cluster_origin - Vec2::splat(pad);
+        let window_size = cluster_size + Vec2::splat(pad * 2.0);
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(window_origin));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(window_size));
+        let local_follow = follow - window_origin.to_vec2();
+        let local_screen = Rect::from_min_size(Pos2::ZERO, window_size);
+
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(Color32::TRANSPARENT))
             .show(ctx, |ui| {
                 let painter = ui.painter();
-                let screen = ui.max_rect();
-                if let Some(rect) = self.highlight.filter(|rect| {
-                    rect.width() < 560.0 && rect.height() < 240.0
-                }) {
-                    paint_highlight(painter, rect, time as f32, view.mode == EngineMode::Annotating);
-                }
-
                 let mood = if view.annotation_saved {
                     CompanionMood::Saved
                 } else if view.annotation_voice_active {
@@ -400,8 +436,12 @@ impl RecorderApp {
                     CompanionMood::Idle
                 };
                 if view.mode == EngineMode::Annotating {
-                    let companion = Rect::from_center_size(follow, Vec2::splat(COMPANION));
-                    let mut field = annotation_field_beside(companion, annotation_chip_size(view), screen);
+                    let companion = Rect::from_center_size(local_follow, Vec2::splat(COMPANION));
+                    let mut field = annotation_field_beside(
+                        companion,
+                        annotation_chip_size(view),
+                        local_screen,
+                    );
                     field = field.translate(Vec2::new(0.0, (1.0 - appear) * 6.0));
                     paint_companion(painter, companion, mood, time as f32, look);
                     paint_annotation_chip(
@@ -411,10 +451,10 @@ impl RecorderApp {
                         (appear, time as f32, self.input_focus),
                     );
                 } else {
-                    let cluster = paint_follower(
+                    paint_follower(
                         painter,
-                        follow,
-                        screen,
+                        local_follow,
+                        local_screen,
                         (
                             self.count_from,
                             count,
@@ -423,23 +463,38 @@ impl RecorderApp {
                         time as f32,
                         look,
                     );
-                    if let (Some(rect), Some(target)) = (
-                        self.highlight.filter(|rect| {
-                            rect.width() < 560.0 && rect.height() < 240.0
-                        }),
-                        target,
-                    ) {
-                        paint_label_chip(
-                            painter,
-                            rect,
-                            screen,
-                            target,
-                            appear.max(0.15),
-                            Some(cluster),
-                        );
-                    }
                 }
             });
+
+        #[cfg(windows)]
+        {
+            let scale = ctx.pixels_per_point().max(0.1);
+            if let Some(bounds) = target.and_then(|item| item.bounds) {
+                uni_recorder::highlight::show_border(bounds.x, bounds.y, bounds.width, bounds.height);
+            } else {
+                uni_recorder::highlight::hide_border();
+            }
+            let _ = scale;
+        }
+        #[cfg(not(windows))]
+        if let (Some(rect), Some(target)) = (
+            self.highlight.filter(|rect| {
+                rect.width() >= 4.0 && rect.height() >= 4.0
+            }),
+            target,
+        ) {
+            show_highlight_viewport(
+                ctx,
+                rect,
+                screen,
+                target,
+                cluster_origin,
+                cluster_size,
+                time as f32,
+                appear,
+                view.mode == EngineMode::Annotating,
+            );
+        }
 
         if view.mode == EngineMode::Annotating {
             if !view.annotation_saved && ctx.input(|input| input.key_pressed(egui::Key::Enter)) {
@@ -462,239 +517,150 @@ impl RecorderApp {
                 .iter()
                 .map(|step| step.note.clone().unwrap_or_default())
                 .collect();
-            self.note_focus = vec![0.0; steps.len()];
-            self.note_hover = vec![0.0; steps.len()];
         }
-        let dt = self.frame_dt(ctx);
         egui::TopBottomPanel::top("toolbar")
-            .frame(Frame::NONE.fill(BG).inner_margin(Margin::symmetric(LIGHT.space.lg as i8, LIGHT.space.md as i8)))
+            .frame(Frame::NONE.fill(c_bg()).inner_margin(Margin::symmetric(skin().space.lg as i8, skin().space.md as i8)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let time = ui.input(|input| input.time) as f32;
                     let (face, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
                     paint_companion(ui.painter(), face, CompanionMood::Idle, time, Vec2::ZERO);
-                    ui.add_space(LIGHT.space.xs);
+                    ui.add_space(skin().space.xs);
                     ui.vertical(|ui| {
-                        ui.label(semibold("复核步骤", LIGHT.font.lg, TEXT));
+                        ui.label(semibold("复核步骤", skin().font.lg, c_text()));
                         ui.label(
                             RichText::new(format!(
                                 "已记录 {} 步  ·  拖动调整顺序",
                                 steps.len()
                             ))
-                            .size(LIGHT.font.xs)
-                            .color(MUTED),
+                            .size(skin().font.xs)
+                            .color(c_muted()),
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        let export = ui.add(
-                            egui::Button::new(semibold("导出", LIGHT.font.sm, ACCENT_INK))
-                                .fill(ACCENT)
-                                .corner_radius(LIGHT.radius.md)
-                                .min_size(Vec2::new(96.0, LIGHT.size.control_md)),
-                        );
+                        let export = ui.add(Button::primary("导出").min_width(96.0));
                         if export.clicked() {
-                            self.engine.command(EngineCommand::Export);
+                            if let Some(dir) = rfd::FileDialog::new()
+                                .set_title("选择导出文件夹")
+                                .pick_folder()
+                            {
+                                self.engine.command(EngineCommand::ExportTo(dir));
+                            }
                         }
-                        let restart = ui.add(
-                            egui::Button::new(RichText::new("新录制").size(LIGHT.font.sm).color(TEXT))
-                                .fill(SURFACE)
-                                .stroke(Stroke::new(1.0_f32, LINE))
-                                .corner_radius(LIGHT.radius.md)
-                                .min_size(Vec2::new(96.0, LIGHT.size.control_md)),
-                        );
+                        let restart = ui.add(Button::new("新录制").min_width(96.0));
                         if restart.clicked() {
                             self.review_notes.clear();
                             self.engine.command(EngineCommand::NewSession);
                         }
                     });
                 });
-                ui.add_space(LIGHT.space.sm);
-                ui.label(RichText::new(display_status(&view.status)).size(LIGHT.font.xs).color(MUTED));
+                ui.add_space(skin().space.sm);
+                ui.label(RichText::new(display_status(&view.status)).size(skin().font.xs).color(c_muted()));
             });
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(BG).inner_margin(Margin::symmetric(LIGHT.space.lg as i8, LIGHT.space.sm as i8)))
+            .frame(Frame::NONE.fill(c_bg()).inner_margin(Margin::symmetric(skin().space.lg as i8, skin().space.sm as i8)))
             .show(ctx, |ui| {
                 if steps.is_empty() || self.review_notes.len() != steps.len() {
                     ui.add_space(24.0);
-                    ui.label(RichText::new("这次录制没有步骤。").size(LIGHT.font.sm).color(MUTED));
+                    ui.label(RichText::new("这次录制没有步骤。").size(skin().font.sm).color(c_muted()));
                     return;
                 }
-                self.row_rects.clear();
-                let mut drop_to = None;
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    for (index, step) in steps.iter().enumerate() {
-                        if index >= self.review_notes.len() {
-                            break;
-                        }
-                        let dragging = self.drag_from == Some(index);
-                        let response = self.step_row(ui, index, step, steps.len(), dragging, dt);
-                        self.row_rects.push(response.rect);
-                        ui.add_space(LIGHT.space.sm);
+                    self.review_list(ui, &steps);
+                });
+            });
+        if let Some(path) = self.preview_path.clone() {
+            let mut open = true;
+            egui::Window::new("截图预览")
+                .open(&mut open)
+                .collapsible(false)
+                .default_size([760.0, 520.0])
+                .show(ctx, |ui| {
+                    let id = egui::Id::new(("shot-texture", path.as_str()));
+                    if let Some(texture) = ui.ctx().data(|data| data.get_temp::<egui::TextureHandle>(id)) {
+                        let size = texture.size_vec2();
+                        let avail = ui.available_size();
+                        let scale = (avail.x / size.x).min(avail.y / size.y).min(1.0);
+                        ui.image((texture.id(), size * scale));
+                    } else if let Some(image) = load_png(&path) {
+                        let texture = ui.ctx().load_texture(
+                            format!("shot-{path}"),
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        ui.ctx().data_mut(|data| data.insert_temp(id, texture.clone()));
+                        let size = texture.size_vec2();
+                        let avail = ui.available_size();
+                        let scale = (avail.x / size.x).min(avail.y / size.y).min(1.0);
+                        ui.image((texture.id(), size * scale));
+                    } else {
+                        ui.label("截图无法读取");
                     }
                 });
-                if let Some(from) = self.drag_from {
-                    if ui.input(|input| input.pointer.any_released()) {
-                        let pointer = ui.input(|input| {
-                            input
-                                .pointer
-                                .interact_pos()
-                                .or(input.pointer.latest_pos())
-                                .or(input.pointer.hover_pos())
-                        });
-                        if let Some(pointer) = pointer {
-                            drop_to = self
-                                .row_rects
-                                .iter()
-                                .position(|rect| pointer.y < rect.center().y)
-                                .or(Some(self.row_rects.len().saturating_sub(1)));
-                        }
-                        if let Some(mut to) = drop_to {
-                            if to > from {
-                                to = to.saturating_sub(1);
-                            }
-                            if to != from && to < steps.len() {
-                                self.engine.command(EngineCommand::MoveStep { from, to });
-                                let note = self.review_notes.remove(from);
-                                self.review_notes.insert(to, note);
-                            }
-                        }
-                        self.drag_from = None;
-                    } else if let Some(pointer) = ui.input(|input| input.pointer.hover_pos()) {
-                        if let Some(rect) = self.row_rects.iter().find(|rect| {
-                            pointer.y >= rect.top() && pointer.y <= rect.bottom()
-                        }) {
-                            ui.painter().hline(
-                                rect.x_range(),
-                                if pointer.y < rect.center().y {
-                                    rect.top() - 3.0
-                                } else {
-                                    rect.bottom() + 3.0
-                                },
-                                Stroke::new(2.0_f32, ACCENT),
-                            );
-                        }
-                    }
-                }
-            });
+            if !open {
+                self.preview_path = None;
+            }
+        }
     }
 
-    fn step_row(
-        &mut self,
-        ui: &mut egui::Ui,
-        index: usize,
-        step: &Step,
-        len: usize,
-        dragging: bool,
-        dt: f32,
-    ) -> egui::Response {
-        let fill = if dragging {
-            LIGHT.color.brand_subtle
-        } else {
-            SURFACE
-        };
-        Frame::NONE
-            .fill(fill)
-            .stroke(Stroke::new(1.0_f32, if dragging { ACCENT } else { LINE }))
-            .corner_radius(LIGHT.radius.lg)
-            .inner_margin(Margin::symmetric(LIGHT.space.md as i8, LIGHT.space.sm as i8))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (handle, handle_response) =
-                        ui.allocate_exact_size(Vec2::new(28.0, LIGHT.size.control_md), Sense::drag());
-                    paint_drag_handle(ui.painter(), handle, MUTED);
-                    if handle_response.drag_started() {
-                        self.drag_from = Some(index);
-                    }
-                    handle_response.on_hover_text("拖动调整顺序");
-                    let (badge, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-                    ui.painter()
-                        .circle_filled(badge.center(), 14.0, SURFACE_RAISED);
-                    ui.painter().text(
-                        badge.center(),
-                        Align2::CENTER_CENTER,
-                        format!("{}", index + 1),
-                        FontId::new(LIGHT.font.xs, FontFamily::Name("semibold".into())),
-                        ACCENT,
-                    );
-                    ui.vertical(|ui| {
-                        ui.label(semibold(&review_summary(step), LIGHT.font.sm, TEXT));
-                        let mut meta = format!(
-                            "{}   {}",
-                            step.target.application.as_deref().unwrap_or("未知应用"),
-                            step.target.window_title.as_deref().unwrap_or("")
-                        );
-                        if let Some(selector) = step
-                            .target
-                            .dom
-                            .as_ref()
-                            .and_then(|dom| dom.selector.as_deref())
-                        {
-                            meta.push_str("   ");
-                            meta.push_str(selector);
-                        }
-                        ui.label(RichText::new(meta).size(LIGHT.font.xs).color(MUTED));
-                        if let Some(xpath) = step.target.dom.as_ref().and_then(|dom| dom.xpath.as_deref())
-                        {
-                            if !xpath.is_empty() {
-                                ui.label(
-                                    RichText::new(format!("XPath  {xpath}"))
-                                        .size(LIGHT.font.xs)
-                                        .color(XPATH),
-                                );
-                            }
-                        }
-                    });
-                    if step.target.reliability == Reliability::Low {
-                        ui.with_layout(egui::Layout::right_to_left(Align::TOP), |ui| {
-                            ui.label(RichText::new("可靠性较低").size(LIGHT.font.xs).color(CORAL));
-                        });
-                    }
-                });
-                ui.add_space(LIGHT.space.sm);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("备注").size(LIGHT.font.xs).color(MUTED));
-                    let width = (ui.available_width() - 230.0).max(160.0);
-                    let note = paint_note_field(ui, self, index, width, dt);
-                    if note.changed() {
-                        let edited = self.review_notes.get(index).cloned().unwrap_or_default();
-                        self.engine.command(EngineCommand::EditNote {
-                            index,
-                            note: edited,
-                        });
-                    }
-                    if quiet_button(ui, "上移").clicked() && index > 0 {
-                        self.engine.command(EngineCommand::MoveStep {
-                            from: index,
-                            to: index - 1,
-                        });
-                        self.review_notes.swap(index, index - 1);
-                        self.note_focus.swap(index, index - 1);
-                        self.note_hover.swap(index, index - 1);
-                    }
-                    if quiet_button(ui, "下移").clicked() && index + 1 < len {
-                        self.engine.command(EngineCommand::MoveStep {
-                            from: index,
-                            to: index + 1,
-                        });
-                        self.review_notes.swap(index, index + 1);
-                        self.note_focus.swap(index, index + 1);
-                        self.note_hover.swap(index, index + 1);
-                    }
-                    if quiet_button(ui, "删除").clicked() {
-                        self.engine.command(EngineCommand::DeleteStep(index));
-                        if index < self.review_notes.len() {
-                            self.review_notes.remove(index);
-                        }
-                        if index < self.note_focus.len() {
-                            self.note_focus.remove(index);
-                        }
-                        if index < self.note_hover.len() {
-                            self.note_hover.remove(index);
-                        }
-                    }
-                });
+    /// Review list on egui-skin's sortable list. Rows keep the recorder's own
+    /// content: summary, app/window, selector, XPath, note field, and the
+    /// 上移 / 下移 / 删除 buttons. Dragging the handle reorders.
+    fn review_list(&mut self, ui: &mut egui::Ui, steps: &[Step]) {
+        let mut rows: Vec<ReviewRow> = steps
+            .iter()
+            .enumerate()
+            .map(|(index, step)| ReviewRow {
+                id: step.id,
+                step: step.clone(),
+                note: self.review_notes.get(index).cloned().unwrap_or_default(),
             })
-            .response
+            .collect();
+        let before: Vec<uuid::Uuid> = rows.iter().map(|row| row.id).collect();
+        let len = rows.len();
+        let mut actions: Vec<RowAction> = Vec::new();
+        ui.add(SortableList::new(&mut rows, |ui, row: SortableRow, item| {
+            review_row(ui, row, item, len, &mut actions);
+        }));
+
+        // Apply explicit button actions first; they address the pre-drag order.
+        let mut structural = false;
+        for action in actions {
+            match action {
+                RowAction::Preview(path) => {
+                    self.preview_path = Some(path);
+                }
+                RowAction::EditNote { index, note } => {
+                    if let Some(slot) = self.review_notes.get_mut(index) {
+                        *slot = note.clone();
+                    }
+                    self.engine.command(EngineCommand::EditNote { index, note });
+                }
+                RowAction::Move { from, to } => {
+                    self.engine.command(EngineCommand::MoveStep { from, to });
+                    self.review_notes.swap(from, to);
+                    structural = true;
+                }
+                RowAction::Delete(index) => {
+                    self.engine.command(EngineCommand::DeleteStep(index));
+                    if index < self.review_notes.len() {
+                        self.review_notes.remove(index);
+                    }
+                    structural = true;
+                }
+            }
+        }
+        if structural {
+            return;
+        }
+
+        let after: Vec<uuid::Uuid> = rows.iter().map(|row| row.id).collect();
+        if before != after {
+            if let Some((from, to)) = single_move(&before, &after) {
+                self.engine.command(EngineCommand::MoveStep { from, to });
+            }
+        }
+        self.review_notes = rows.into_iter().map(|row| row.note).collect();
     }
 
     fn frame_dt(&mut self, ctx: &egui::Context) -> f32 {
@@ -709,32 +675,157 @@ impl RecorderApp {
     }
 }
 
+struct ReviewRow {
+    id: uuid::Uuid,
+    step: Step,
+    note: String,
+}
+
+enum RowAction {
+    EditNote { index: usize, note: String },
+    Move { from: usize, to: usize },
+    Delete(usize),
+    Preview(String),
+}
+
+/// Find the single remove-and-insert that turns the previous order into the new one.
+fn single_move(before: &[uuid::Uuid], after: &[uuid::Uuid]) -> Option<(usize, usize)> {
+    for from in 0..before.len() {
+        for to in 0..before.len() {
+            if from == to {
+                continue;
+            }
+            let mut trial = before.to_vec();
+            let item = trial.remove(from);
+            trial.insert(to, item);
+            if trial == after {
+                return Some((from, to));
+            }
+        }
+    }
+    None
+}
+
+fn review_row(
+    ui: &mut egui::Ui,
+    row: SortableRow,
+    item: &mut ReviewRow,
+    len: usize,
+    actions: &mut Vec<RowAction>,
+) {
+    let index = row.index;
+    let step = &item.step;
+    ui.add_space(skin().space.xs);
+    ui.horizontal(|ui| {
+        ui.add(Badge::new(format!("{}", index + 1)).intent(Intent::Info));
+        ui.vertical(|ui| {
+            ui.label(semibold(&review_summary(step), skin().font.sm, c_text()));
+            let mut meta = format!(
+                "{}   {}",
+                step.target.application.as_deref().unwrap_or("未知应用"),
+                step.target.window_title.as_deref().unwrap_or("")
+            );
+            if let Some(selector) = step
+                .target
+                .dom
+                .as_ref()
+                .and_then(|dom| dom.selector.as_deref())
+            {
+                meta.push_str("   ");
+                meta.push_str(selector);
+            }
+            ui.label(RichText::new(meta).size(skin().font.xs).color(c_muted()));
+            if let Some(xpath) = step.target.dom.as_ref().and_then(|dom| dom.xpath.as_deref()) {
+                if !xpath.is_empty() {
+                    ui.label(
+                        RichText::new(format!("XPath  {xpath}"))
+                            .size(skin().font.xs)
+                            .color(c_xpath()),
+                    );
+                }
+            }
+        });
+        if step.target.reliability == Reliability::Low {
+            ui.with_layout(egui::Layout::right_to_left(Align::TOP), |ui| {
+                ui.add(Tag::new("可靠性较低").intent(Intent::Danger));
+            });
+        }
+    });
+    ui.add_space(skin().space.sm);
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+        ui.label(RichText::new("备注").size(skin().font.sm).color(c_muted()));
+        let width = (ui.available_width() - 230.0).max(160.0);
+        let note = ui
+            .push_id(("review-note", item.id), |ui| {
+                ui.add(
+                    Input::new(&mut item.note)
+                        .placeholder("添加备注")
+                        .size(ControlSize::Sm)
+                        .desired_width(width),
+                )
+            })
+            .inner;
+        if note.changed() {
+            actions.push(RowAction::EditNote {
+                index,
+                note: item.note.clone(),
+            });
+        }
+        if ui
+            .add(Button::new("上移").size(ControlSize::Sm).enabled(index > 0))
+            .clicked()
+            && index > 0
+        {
+            actions.push(RowAction::Move {
+                from: index,
+                to: index - 1,
+            });
+        }
+        if ui
+            .add(
+                Button::new("下移")
+                    .size(ControlSize::Sm)
+                    .enabled(index + 1 < len),
+            )
+            .clicked()
+            && index + 1 < len
+        {
+            actions.push(RowAction::Move {
+                from: index,
+                to: index + 1,
+            });
+        }
+        if ui
+            .add(Button::new("删除").size(ControlSize::Sm))
+            .clicked()
+        {
+            actions.push(RowAction::Delete(index));
+        }
+        });
+    });
+    if step.element_image.is_some() || step.screenshot.is_some() {
+        ui.add_space(skin().space.xs);
+        ui.horizontal(|ui| {
+            if let Some(path) = step.element_image.as_deref() {
+                if show_shot(ui, path, "组件") {
+                    actions.push(RowAction::Preview(path.to_string()));
+                }
+            }
+            if let Some(path) = step.screenshot.as_deref() {
+                if show_shot(ui, path, "桌面") {
+                    actions.push(RowAction::Preview(path.to_string()));
+                }
+            }
+        });
+    }
+    ui.add_space(skin().space.xs);
+}
+
 fn shortcut_row(ui: &mut egui::Ui, shortcut: &str, label: &str) {
     ui.horizontal(|ui| {
-        let text = shortcut_label(shortcut);
-        let galley = ui.painter().layout_no_wrap(
-            text.clone(),
-            FontId::new(LIGHT.font.xs, FontFamily::Name("semibold".into())),
-            TEXT,
-        );
-        let width = galley.size().x + LIGHT.space.md * 2.0;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, LIGHT.size.control_sm), Sense::hover());
-        ui.painter().rect(
-            rect,
-            LIGHT.radius.md,
-            SURFACE_RAISED,
-            Stroke::new(1.0_f32, LINE),
-            StrokeKind::Inside,
-        );
-        ui.painter().galley(
-            Pos2::new(
-                rect.center().x - galley.size().x * 0.5,
-                rect.center().y - galley.size().y * 0.5,
-            ),
-            galley,
-            TEXT,
-        );
-        ui.label(RichText::new(label).size(LIGHT.font.sm).color(TEXT));
+        ui.add(Kbd::new(shortcut_label(shortcut)));
+        ui.label(RichText::new(label).size(skin().font.sm).color(c_text()));
     });
 }
 
@@ -752,141 +843,166 @@ fn shortcut_label(shortcut: &str) -> String {
         .join("+")
 }
 
-fn quiet_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(label).size(LIGHT.font.xs).color(TEXT))
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.0_f32, LINE))
-            .corner_radius(LIGHT.radius.md)
-            .min_size(Vec2::new(58.0, LIGHT.size.control_sm)),
-    )
-}
-
-fn paint_primary_button(ui: &mut egui::Ui, label: &str, press: f32) -> egui::Response {
-    let width = ui.available_width();
-    let height = LIGHT.size.control_lg - press * 1.5;
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(width, LIGHT.size.control_lg), Sense::click());
-    let draw = Rect::from_center_size(rect.center(), Vec2::new(width - press * 2.0, height));
-    let fill = if response.is_pointer_button_down_on() {
-        LIGHT.color.brand_active
-    } else if response.hovered() {
-        LIGHT.color.brand_hover
-    } else {
-        ACCENT
-    };
-    ui.painter()
-        .rect(draw, LIGHT.radius.md, fill, Stroke::NONE, StrokeKind::Inside);
-    if response.has_focus() {
-        paint_focus_ring(ui.painter(), draw, LIGHT.radius.md);
-    }
-    ui.painter().text(
-        draw.center(),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::new(LIGHT.font.sm, FontFamily::Name("semibold".into())),
-        ACCENT_INK,
-    );
-    response
-}
-
-fn paint_focus_ring(painter: &egui::Painter, rect: Rect, radius: f32) {
-    let ring = rect.expand(LIGHT.size.focus_offset + LIGHT.size.focus_ring * 0.5);
-    painter.rect(
-        ring,
-        radius + LIGHT.size.focus_offset,
-        Color32::TRANSPARENT,
-        Stroke::new(LIGHT.size.focus_ring, LIGHT.color.focus),
-        StrokeKind::Outside,
-    );
-}
-
+/// Field chrome for custom-drawn inputs, resolved by egui-skin's slots.
+/// The focus treatment fades in with the annotation animation.
 fn paint_input_chrome(painter: &egui::Painter, rect: Rect, focus_t: f32, hover_t: f32) {
-    let state = InputState::resolve(false, focus_t > 0.5, hover_t > 0.5);
-    let target = tokens::input_chrome(state);
-    let idle = tokens::input_chrome(InputState::Normal);
-    let fill = tokens::mix(idle.fill, target.fill, focus_t.max(hover_t * 0.35));
-    let border = tokens::mix(idle.border, target.border, focus_t.max(hover_t));
-    painter.rect(
-        rect,
-        LIGHT.radius.md,
-        fill,
-        Stroke::new(1.0_f32, border),
-        StrokeKind::Inside,
+    let tokens = skin();
+    let slots = current_slots(painter.ctx());
+    let focused = focus_t > 0.5;
+    let mut paint = slots.field_paint(
+        &tokens,
+        FieldVisual {
+            hovered: hover_t > 0.5,
+            focused,
+            enabled: true,
+            error: false,
+        },
     );
-    if target.ring && focus_t > 0.05 {
-        let ring = rect.expand(LIGHT.size.focus_offset + LIGHT.size.focus_ring * 0.5);
-        painter.rect(
-            ring,
-            LIGHT.radius.md + LIGHT.size.focus_offset,
-            Color32::TRANSPARENT,
-            Stroke::new(
-                LIGHT.size.focus_ring,
-                Color32::from_rgba_unmultiplied(
-                    LIGHT.color.focus.r(),
-                    LIGHT.color.focus.g(),
-                    LIGHT.color.focus.b(),
-                    (focus_t.clamp(0.0, 1.0) * 255.0) as u8,
-                ),
-            ),
-            StrokeKind::Outside,
+    // The overlay window is transparent, so a transparent theme fill would
+    // show the desktop through the field. Fall back to the surface color.
+    if paint.fill == Color32::TRANSPARENT {
+        paint.fill = c_field();
+    }
+    if !focused {
+        paint.halo = None;
+    } else if let Some((halo, width, offset)) = paint.halo {
+        paint.halo = Some((fade(halo, focus_t), width, offset));
+    }
+    paint_field(painter, rect, tokens.radius.md, &paint);
+}
+
+
+fn show_shot(ui: &mut egui::Ui, path: &str, label: &str) -> bool {
+    let id = egui::Id::new(("shot-texture", path));
+    let cached = ui.ctx().data(|data| data.get_temp::<egui::TextureHandle>(id));
+    let texture = if let Some(texture) = cached {
+        texture
+    } else if let Some(image) = load_png(path) {
+        let texture = ui.ctx().load_texture(
+            format!("shot-{path}"),
+            image,
+            egui::TextureOptions::LINEAR,
         );
-    }
-}
-
-fn paint_note_field(
-    ui: &mut egui::Ui,
-    app: &mut RecorderApp,
-    index: usize,
-    width: f32,
-    dt: f32,
-) -> egui::Response {
-    if app.note_focus.len() <= index {
-        app.note_focus.resize(index + 1, 0.0);
-        app.note_hover.resize(index + 1, 0.0);
-    }
-    let height = LIGHT.size.control_sm;
-    let (rect, hover) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    let id = ui.id().with(("review-note", index));
-    let focused = ui.memory(|memory| memory.has_focus(id));
-    app.note_focus[index] = tokens::approach(app.note_focus[index], if focused { 1.0 } else { 0.0 }, dt);
-    app.note_hover[index] = tokens::approach(
-        app.note_hover[index],
-        if hover.hovered() { 1.0 } else { 0.0 },
-        dt,
-    );
-    paint_input_chrome(
-        ui.painter(),
-        rect,
-        app.note_focus[index],
-        app.note_hover[index],
-    );
-    let Some(note_text) = app.review_notes.get_mut(index) else {
-        return hover;
+        ui.ctx().data_mut(|data| data.insert_temp(id, texture.clone()));
+        texture
+    } else {
+        ui.label(RichText::new(format!("{label}截图无法读取")).size(skin().font.xs).color(c_muted()));
+        return false;
     };
-    let inner = rect.shrink2(Vec2::new(LIGHT.space.sm, LIGHT.space.xs));
-    ui.put(
-        inner,
-        egui::TextEdit::singleline(note_text)
-            .id(id)
-            .frame(false)
-            .desired_width(inner.width())
-            .hint_text("添加备注")
-            .text_color(TEXT)
-            .font(FontId::new(LIGHT.font.sm, FontFamily::Proportional)),
-    )
+    let mut clicked = false;
+    ui.vertical(|ui| {
+        ui.label(RichText::new(label).size(skin().font.xs).color(c_muted()));
+        let size = texture.size_vec2();
+        let scale = (280.0 / size.x).min(160.0 / size.y).min(1.0);
+        let response = ui.add(
+            egui::Image::new((texture.id(), size * scale)).sense(Sense::click()),
+        );
+        if response.clicked() {
+            clicked = true;
+        }
+        response.on_hover_text("点击查看大图");
+    });
+    clicked
 }
 
-fn paint_drag_handle(painter: &egui::Painter, rect: Rect, color: Color32) {
-    for row in 0..3 {
-        for col in 0..2 {
-            let center = Pos2::new(
-                rect.left() + 5.0 + col as f32 * 6.0,
-                rect.top() + 7.0 + row as f32 * 6.0,
-            );
-            painter.circle_filled(center, 1.5, color);
-        }
+fn load_png(path: &str) -> Option<egui::ColorImage> {
+    let file = std::fs::File::open(path).ok()?;
+    let decoder = png::Decoder::new(std::io::BufReader::new(file));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba {
+        return None;
     }
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [info.width as usize, info.height as usize],
+        &buf[..info.buffer_size()],
+    ))
+}
+
+fn screen_pos(ctx: &egui::Context, point: Point) -> Pos2 {
+    let scale = ctx.pixels_per_point().max(0.1);
+    Pos2::new(point.x as f32 / scale, point.y as f32 / scale)
+}
+
+fn bounds_to_screen(ctx: &egui::Context, bounds: Bounds) -> Option<Rect> {
+    if bounds.width <= 1 || bounds.height <= 1 {
+        return None;
+    }
+    let min = screen_pos(
+        ctx,
+        Point {
+            x: bounds.x,
+            y: bounds.y,
+        },
+    );
+    let max = screen_pos(
+        ctx,
+        Point {
+            x: bounds.x + bounds.width,
+            y: bounds.y + bounds.height,
+        },
+    );
+    Some(Rect::from_min_max(min, max))
+}
+
+fn show_highlight_viewport(
+    ctx: &egui::Context,
+    rect: Rect,
+    screen: Rect,
+    target: &Target,
+    cluster_origin: Pos2,
+    cluster_size: Vec2,
+    time: f32,
+    appear: f32,
+    locked: bool,
+) {
+    let caption = chip_caption(target);
+    let label_size = Vec2::new(
+        (caption.chars().count() as f32 * 8.0 + 30.0).clamp(72.0, 280.0),
+        skin().size.control_sm,
+    );
+    let cluster = Rect::from_min_size(cluster_origin, cluster_size);
+    let label = label_chip_rect(rect, screen, label_size, Some(cluster));
+    let union = rect.union(label).expand(8.0);
+    let origin = union.min;
+    let size = union.size();
+    let target = target.clone();
+    ctx.show_viewport_immediate(
+        egui::ViewportId::from_hash_of("uni-recorder-highlight"),
+        ViewportBuilder::default()
+            .with_title("Uni-Recorder")
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_mouse_passthrough(true)
+            .with_taskbar(false)
+            .with_resizable(false)
+            .with_active(false)
+            .with_position(origin)
+            .with_inner_size(size),
+        move |ctx, _class| {
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(origin));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+            egui::CentralPanel::default()
+                .frame(Frame::NONE.fill(Color32::TRANSPARENT))
+                .show(ctx, |ui| {
+                    let painter = ui.painter();
+                    let shift = origin.to_vec2();
+                    paint_highlight(painter, rect.translate(-shift), time, locked);
+                    if !locked {
+                        paint_label_chip(
+                            painter,
+                            rect.translate(-shift),
+                            Rect::from_min_size(Pos2::ZERO, size).translate(screen.min.to_vec2()),
+                            &target,
+                            appear.max(0.15),
+                            Some(cluster.translate(-shift)),
+                        );
+                    }
+                });
+        },
+    );
 }
 
 fn screen_to_local(ctx: &egui::Context, point: Point) -> Pos2 {
@@ -1042,14 +1158,14 @@ fn annotation_chip_size(view: &EngineView) -> Vec2 {
     let draft = view.annotation_draft.clone().unwrap_or_default();
     let chars = draft.chars().count().max(if view.annotation_saved { 4 } else { 12 });
     let width = (196.0_f32 + chars as f32 * 8.0).clamp(340.0, 520.0);
-    Vec2::new(width, LIGHT.size.control_md)
+    Vec2::new(width, skin().size.control_md)
 }
 
 fn annotation_cluster_size(view: &EngineView) -> Vec2 {
     let chip = annotation_chip_size(view);
     Vec2::new(
-        COMPANION + LIGHT.space.md + chip.x,
-        COMPANION.max(chip.y + LIGHT.size.focus_ring * 2.0 + LIGHT.size.focus_offset),
+        COMPANION + skin().space.md + chip.x,
+        COMPANION.max(chip.y + skin().size.focus_ring * 2.0 + skin().size.focus_offset),
     )
 }
 
@@ -1084,7 +1200,7 @@ fn annotation_parts(cluster: Rect, chip_size: Vec2) -> (Rect, Rect) {
     );
     let field = Rect::from_min_size(
         Pos2::new(
-            companion.right() + LIGHT.space.md,
+            companion.right() + skin().space.md,
             cluster.center().y - chip_size.y * 0.5,
         ),
         chip_size,
@@ -1095,7 +1211,7 @@ fn annotation_parts(cluster: Rect, chip_size: Vec2) -> (Rect, Rect) {
 fn annotation_field_beside(companion: Rect, chip_size: Vec2, screen: Rect) -> Rect {
     let origin = clamp_origin(
         Pos2::new(
-            companion.right() + LIGHT.space.md,
+            companion.right() + skin().space.md,
             companion.center().y - chip_size.y * 0.5,
         ),
         chip_size,
@@ -1109,22 +1225,25 @@ fn paint_highlight(painter: &egui::Painter, rect: Rect, time: f32, locked: bool)
     let alpha = if locked { 230 } else { (168.0 + 62.0 * pulse) as u8 };
     let grow = if locked { 3.0 } else { 2.0 + pulse * 1.6 };
     let rect = rect.expand(grow);
+    let ink = c_text();
+    let tint = |a: u8| Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), a);
     painter.rect(
         rect,
-        LIGHT.radius.md,
-        Color32::from_rgba_unmultiplied(24, 24, 27, if locked { 18 } else { (8.0 + 8.0 * pulse) as u8 }),
-        Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(24, 24, 27, alpha)),
+        skin().radius.md,
+        tint(if locked { 18 } else { (8.0 + 8.0 * pulse) as u8 }),
+        Stroke::new(1.6_f32, tint(alpha)),
         StrokeKind::Outside,
     );
 }
 
 fn paint_chip_shell(painter: &egui::Painter, rect: Rect, radius: f32, appear: f32) {
-    painter.rect(
+    paint_rounded(
+        painter,
         rect,
         radius,
-        fade(SURFACE, appear),
-        Stroke::new(1.0_f32, fade(LINE, appear)),
-        StrokeKind::Inside,
+        fade(c_surface(), appear),
+        fade(c_line(), appear),
+        1.0,
     );
 }
 
@@ -1182,25 +1301,25 @@ fn paint_label_chip(
     let text = chip_caption(target);
     let galley = painter.layout_no_wrap(
         text,
-        FontId::new(LIGHT.font.xs, FontFamily::Name("semibold".into())),
-        fade(TEXT, appear),
+        FontId::new(skin().font.xs, FontFamily::Name("semibold".into())),
+        fade(c_text(), appear),
     );
     let size = Vec2::new(
         (galley.size().x + 30.0).min(screen.width() - 16.0),
-        LIGHT.size.control_sm,
+        skin().size.control_sm,
     );
     let mut rect = label_chip_rect(element, screen, size, after);
     rect = rect.translate(Vec2::new(0.0, (1.0 - appear) * 5.0));
-    paint_chip_shell(painter, rect, LIGHT.radius.md, appear);
+    paint_chip_shell(painter, rect, skin().radius.md, appear);
     painter.circle_filled(
         Pos2::new(rect.left() + 11.0, rect.center().y),
         3.0,
-        fade(ACCENT, appear),
+        fade(c_accent(), appear),
     );
     painter.galley(
         Pos2::new(rect.left() + 18.0, rect.center().y - galley.size().y * 0.5),
         galley,
-        fade(TEXT, appear),
+        fade(c_text(), appear),
     );
 }
 
@@ -1219,15 +1338,15 @@ fn paint_follower(
     let label = "录制中";
     let galley = painter.layout_no_wrap(
         label.to_string(),
-        FontId::new(LIGHT.font.sm, FontFamily::Name("semibold".into())),
-        TEXT,
+        FontId::new(skin().font.sm, FontFamily::Name("semibold".into())),
+        c_text(),
     );
     let chip_w = recording_chip_width(count);
-    let mut min = Pos2::new(follow.x + COMPANION * 0.46, follow.y - LIGHT.size.control_sm * 0.5);
+    let mut min = Pos2::new(follow.x + COMPANION * 0.46, follow.y - skin().size.control_sm * 0.5);
     min.x = min.x.clamp(screen.left() + 8.0, screen.right() - chip_w - 8.0);
-    min.y = min.y.clamp(screen.top() + 8.0, screen.bottom() - LIGHT.size.control_md);
-    let chip = Rect::from_min_size(min, Vec2::new(chip_w, LIGHT.size.control_sm));
-    paint_chip_shell(painter, chip, LIGHT.radius.md, 1.0);
+    min.y = min.y.clamp(screen.top() + 8.0, screen.bottom() - skin().size.control_md);
+    let chip = Rect::from_min_size(min, Vec2::new(chip_w, skin().size.control_sm));
+    paint_chip_shell(painter, chip, skin().radius.md, 1.0);
     let pulse = 0.55 + 0.45 * ((time * 3.2).sin() * 0.5 + 0.5);
     painter.circle_filled(
         Pos2::new(chip.left() + 16.0, chip.center().y),
@@ -1237,7 +1356,7 @@ fn paint_follower(
     painter.galley(
         Pos2::new(chip.left() + 27.0, chip.center().y - galley.size().y * 0.5),
         galley,
-        TEXT,
+        c_text(),
     );
     paint_flow_count(
         painter,
@@ -1250,14 +1369,14 @@ fn paint_follower(
 }
 
 fn paint_flow_count(painter: &egui::Painter, center: Pos2, from: usize, to: usize, t: f32) {
-    let font = FontId::new(LIGHT.font.xs, FontFamily::Proportional);
+    let font = FontId::new(skin().font.xs, FontFamily::Proportional);
     if (t - 1.0).abs() < f32::EPSILON || from == to {
         painter.text(
             center,
             Align2::CENTER_CENTER,
             format!("{to} 步"),
             font,
-            MUTED,
+            c_muted(),
         );
         return;
     }
@@ -1267,19 +1386,19 @@ fn paint_flow_count(painter: &egui::Painter, center: Pos2, from: usize, to: usiz
         Align2::CENTER_CENTER,
         format!("{from} 步"),
         font.clone(),
-        Color32::from_rgba_unmultiplied(MUTED.r(), MUTED.g(), MUTED.b(), ((1.0 - t) * 255.0) as u8),
+        Color32::from_rgba_unmultiplied(c_muted().r(), c_muted().g(), c_muted().b(), ((1.0 - t) * 255.0) as u8),
     );
     painter.text(
         center + Vec2::new(0.0, 10.0 - rise),
         Align2::CENTER_CENTER,
         format!("{to} 步"),
         font,
-        Color32::from_rgba_unmultiplied(MUTED.r(), MUTED.g(), MUTED.b(), (t * 255.0) as u8),
+        Color32::from_rgba_unmultiplied(c_muted().r(), c_muted().g(), c_muted().b(), (t * 255.0) as u8),
     );
 }
 
 fn fit_label(painter: &egui::Painter, text: &str, font: FontId, max_width: f32) -> String {
-    if painter.layout_no_wrap(text.to_string(), font.clone(), TEXT).size().x <= max_width {
+    if painter.layout_no_wrap(text.to_string(), font.clone(), c_text()).size().x <= max_width {
         return text.to_string();
     }
     let mut out = String::new();
@@ -1287,7 +1406,7 @@ fn fit_label(painter: &egui::Painter, text: &str, font: FontId, max_width: f32) 
         let mut next = out.clone();
         next.push(ch);
         next.push('…');
-        if painter.layout_no_wrap(next.clone(), font.clone(), TEXT).size().x > max_width {
+        if painter.layout_no_wrap(next.clone(), font.clone(), c_text()).size().x > max_width {
             break;
         }
         out.push(ch);
@@ -1324,40 +1443,40 @@ fn paint_annotation_chip(
     } else {
         name
     };
-    let caption_color = if view.annotation_saved { OK } else { TEXT };
-    let caption_font = FontId::new(LIGHT.font.xs, FontFamily::Name("semibold".into()));
+    let caption_color = if view.annotation_saved { c_ok() } else { c_text() };
+    let caption_font = FontId::new(skin().font.xs, FontFamily::Name("semibold".into()));
     let caption = fit_label(painter, &caption, caption_font.clone(), 88.0);
     let caption_galley = painter.layout_no_wrap(caption, caption_font, fade(caption_color, appear));
 
     // The chip is the input. Idle fill is sunken; focus brightens it and draws
     // the theme border plus a focus ring. No drop shadow.
     if view.annotation_saved {
-        paint_chip_shell(painter, field, LIGHT.radius.md, appear);
+        paint_chip_shell(painter, field, skin().radius.md, appear);
     } else {
         paint_input_chrome(painter, field, focus_t * appear, 0.0);
     }
 
     painter.galley(
         Pos2::new(
-            field.left() + LIGHT.space.sm,
+            field.left() + skin().space.sm,
             field.center().y - caption_galley.size().y * 0.5,
         ),
         caption_galley.clone(),
         fade(caption_color, appear),
     );
 
-    let split = field.left() + LIGHT.space.md + caption_galley.size().x;
+    let split = field.left() + skin().space.md + caption_galley.size().x;
     painter.line_segment(
         [
-            Pos2::new(split, field.top() + LIGHT.space.sm),
-            Pos2::new(split, field.bottom() - LIGHT.space.sm),
+            Pos2::new(split, field.top() + skin().space.sm),
+            Pos2::new(split, field.bottom() - skin().space.sm),
         ],
-        Stroke::new(1.0_f32, fade(LINE, appear)),
+        Stroke::new(1.0_f32, fade(c_line(), appear)),
     );
 
     if view.annotation_saved {
         let check = Pos2::new(field.right() - 16.0, field.center().y);
-        painter.circle_filled(check, 8.0, fade(OK, appear));
+        painter.circle_filled(check, 8.0, fade(c_ok(), appear));
         painter.line_segment(
             [
                 check + Vec2::new(-3.2, 0.2),
@@ -1383,12 +1502,12 @@ fn paint_annotation_chip(
         draft.clone()
     };
     let text_color = if draft.is_empty() && !view.annotation_saved {
-        MUTED
+        c_muted()
     } else {
-        TEXT
+        c_text()
     };
-    let text_font = FontId::new(LIGHT.font.sm, FontFamily::Proportional);
-    let text_left = split + LIGHT.space.sm;
+    let text_font = FontId::new(skin().font.sm, FontFamily::Proportional);
+    let text_left = split + skin().space.sm;
     let shown = fit_label(
         painter,
         &shown,
@@ -1396,7 +1515,7 @@ fn paint_annotation_chip(
         (field.right() - if view.annotation_saved { 32.0 } else { 12.0 } - text_left).max(24.0),
     );
     let text_galley = painter.layout_no_wrap(shown, text_font.clone(), fade(text_color, appear));
-    let clipped = painter.with_clip_rect(field.shrink2(Vec2::new(LIGHT.space.sm, LIGHT.space.xs)));
+    let clipped = painter.with_clip_rect(field.shrink2(Vec2::new(skin().space.sm, skin().space.xs)));
     clipped.galley(
         Pos2::new(text_left, field.center().y - text_galley.size().y * 0.5),
         text_galley,
@@ -1407,7 +1526,7 @@ fn paint_annotation_chip(
             0.0
         } else {
             painter
-                .layout_no_wrap(draft, text_font, TEXT)
+                .layout_no_wrap(draft, text_font, c_text())
                 .size()
                 .x
         };
@@ -1417,7 +1536,7 @@ fn paint_annotation_chip(
                 Pos2::new(caret_x, field.top() + 8.0),
                 Pos2::new(caret_x, field.bottom() - 8.0),
             ],
-            Stroke::new(1.4_f32, fade(ACCENT, appear)),
+            Stroke::new(1.4_f32, fade(c_accent(), appear)),
         );
     }
 }
@@ -1570,7 +1689,7 @@ fn paint_companion(
 
     if mood == CompanionMood::Saved {
         let check = Pos2::new(body.right() - 2.0 * scale, body.bottom() - 2.0 * scale);
-        painter.circle_filled(check, 6.2 * scale, OK);
+        painter.circle_filled(check, 6.2 * scale, c_ok());
         painter.line_segment(
             [
                 check + Vec2::new(-2.6 * scale, 0.2 * scale),
@@ -1806,12 +1925,21 @@ fn load_cjk_font() -> Option<(Vec<u8>, u32)> {
     })
 }
 
+fn app_icon() -> egui::IconData {
+    egui::IconData {
+        rgba: include_bytes!("../assets/uni-recorder.rgba").to_vec(),
+        width: 256,
+        height: 256,
+    }
+}
+
 pub fn run(engine: Arc<Engine>) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_inner_size([IDLE_SIZE.x, IDLE_SIZE.y])
             .with_title("Uni-Recorder")
-            .with_transparent(true),
+            .with_transparent(true)
+            .with_icon(app_icon()),
         ..Default::default()
     };
     eframe::run_native(
@@ -1912,5 +2040,26 @@ mod tests {
             companion.left() >= button.right() || companion.top() >= button.bottom(),
             "character {companion:?} should stay beside the locked control {button:?}"
         );
+    }
+}
+
+fn exclude_own_windows_from_capture() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::BOOL;
+        use windows::Win32::Foundation::{HWND, LPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowThreadProcessId, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+        };
+
+        unsafe extern "system" fn visit(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == std::process::id() {
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            }
+            BOOL(1)
+        }
+        let _ = EnumWindows(Some(visit), LPARAM(0));
     }
 }

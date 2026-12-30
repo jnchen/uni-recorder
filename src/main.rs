@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use uni_recorder::a11y;
 use uni_recorder::config::Config;
 use uni_recorder::engine::Engine;
@@ -7,6 +9,10 @@ use std::env;
 use std::sync::Arc;
 
 mod motion;
+// The old local token table is kept only for its tests; the UI now reads
+// egui-skin tokens.
+#[cfg(test)]
+#[allow(dead_code)]
 mod tokens;
 mod ui;
 
@@ -60,11 +66,14 @@ fn main() -> anyhow::Result<()> {
             std::process::exit(2);
         }
         None => {
+            hide_owned_console();
             uni_recorder::browser::start();
             let config = Config::load();
             let engine = Arc::new(Engine::start(config)?);
             ui::run(engine).map_err(|err| anyhow::anyhow!("UI failed: {err}"))?;
-            Ok(())
+            // Background hook, bridge, and accessibility threads must not keep
+            // the process alive after the window is closed.
+            std::process::exit(0);
         }
     }
 }
@@ -74,4 +83,24 @@ fn print_help() {
         "Uni-Recorder — desktop operation recorder\n\n\
          Usage:\n  uni-recorder                 Start the recorder window\n  uni-recorder status          Print accessibility backend status\n  uni-recorder hit-test X Y    Identify the element at a screen point\n  uni-recorder resolve-dom F   Ask the extension to find a saved DOM selector again\n"
     );
+}
+
+/// Hide the console Windows creates when the GUI is started by double-click.
+/// Leave it visible when the process shares a console with a terminal, and do
+/// not touch native-messaging or command-line modes, which use standard I/O.
+fn hide_owned_console() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+
+        let mut pids = [0u32; 8];
+        let count = GetConsoleProcessList(&mut pids);
+        if count == 1 {
+            let hwnd = GetConsoleWindow();
+            if !hwnd.is_invalid() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
 }

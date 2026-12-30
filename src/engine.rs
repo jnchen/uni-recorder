@@ -34,6 +34,7 @@ pub enum EngineCommand {
     MoveStep { from: usize, to: usize },
     EditNote { index: usize, note: String },
     Export,
+    ExportTo(std::path::PathBuf),
     NewSession,
 }
 
@@ -397,9 +398,12 @@ impl Engine {
                     session.set_note(index, Some(note));
                 }
             }
-            EngineCommand::Export => {
+            EngineCommand::Export | EngineCommand::ExportTo(_) => {
                 if let Some(session) = inner.session.as_ref() {
-                    let dir = inner.config.export_directory();
+                    let dir = match &command {
+                        EngineCommand::ExportTo(path) => path.clone(),
+                        _ => inner.config.export_directory(),
+                    };
                     match export_session(session, Path::new(&dir)) {
                         Ok(paths) => {
                             inner.status = format!(
@@ -468,13 +472,22 @@ fn handle_input(
             if !pressed {
                 return;
             }
+            let cached = {
+                let mut inner = engine.lock();
+                inner.hover = point;
+                if inner.mode != EngineMode::Recording {
+                    return;
+                }
+                flush_typing(&mut inner);
+                cached_target(&inner, point)
+            };
+            // Accessibility queries can message the overlay window. Do not hold
+            // the engine lock while that happens, or the UI thread deadlocks in snapshot.
+            let target = cached.unwrap_or_else(|| a11y.element_at(point));
             let mut inner = engine.lock();
-            inner.hover = point;
             if inner.mode != EngineMode::Recording {
                 return;
             }
-            flush_typing(&mut inner);
-            let target = cached_target(&inner, point).unwrap_or_else(|| a11y.element_at(point));
             if is_own_window(&target) {
                 return;
             }
@@ -489,13 +502,20 @@ fn handle_input(
             delta_y,
             point,
         } => {
+            let cached = {
+                let mut inner = engine.lock();
+                inner.hover = point;
+                if inner.mode != EngineMode::Recording {
+                    return;
+                }
+                flush_typing(&mut inner);
+                cached_target(&inner, point)
+            };
+            let target = cached.unwrap_or_else(|| a11y.element_at(point));
             let mut inner = engine.lock();
-            inner.hover = point;
             if inner.mode != EngineMode::Recording {
                 return;
             }
-            flush_typing(&mut inner);
-            let target = cached_target(&inner, point).unwrap_or_else(|| a11y.element_at(point));
             if is_own_window(&target) {
                 return;
             }
@@ -601,7 +621,12 @@ fn handle_input(
             if is_modifier_key(&key) {
                 return;
             }
-            let target = typing_target(a11y, &inner);
+            drop(inner);
+            let target = typing_target_unlocked(a11y, engine);
+            let mut inner = engine.lock();
+            if inner.mode != EngineMode::Recording {
+                return;
+            }
             if is_own_window(&target) {
                 return;
             }
@@ -992,6 +1017,40 @@ fn cancel_annotation(inner: &mut EngineInner) {
     crate::input::set_annotation_capture(false);
 }
 
+fn typing_target_unlocked(
+    a11y: &mut dyn AccessibilityBackend,
+    engine: &Arc<Mutex<EngineInner>>,
+) -> Target {
+    let (hover, last) = {
+        let inner = engine.lock();
+        let last = inner.session.as_ref().and_then(|session| {
+            session.steps.last().and_then(|step| {
+                if step.target.reliability != crate::model::Reliability::Low
+                    && !is_own_window(&step.target)
+                {
+                    Some(step.target.clone())
+                } else {
+                    None
+                }
+            })
+        });
+        (inner.hover, last)
+    };
+    if let Some(focused) = a11y.focused_element() {
+        if focused.reliability != crate::model::Reliability::Low
+            && focused.role.as_deref() != Some("window")
+            && !is_own_window(&focused)
+        {
+            return focused;
+        }
+    }
+    if let Some(last) = last {
+        return last;
+    }
+    a11y.element_at(hover)
+}
+
+#[allow(dead_code)]
 fn typing_target(a11y: &mut dyn AccessibilityBackend, inner: &EngineInner) -> Target {
     if let Some(focused) = a11y.focused_element() {
         if focused.reliability != crate::model::Reliability::Low
@@ -1059,7 +1118,8 @@ fn flush_typing(inner: &mut EngineInner) {
     inner.enrich.spawn_step(step_id, target, point);
 }
 
-fn push_step(inner: &mut EngineInner, step: Step) {
+fn push_step(inner: &mut EngineInner, mut step: Step) {
+    crate::capture::attach_step_images(&mut step);
     if let Some(session) = inner.session.as_mut() {
         session.steps.push(step);
     }
@@ -1089,7 +1149,12 @@ fn is_own_window(target: &Target) -> bool {
         || target
             .process_name
             .as_deref()
-            .map(|n| n.eq_ignore_ascii_case("uni-recorder"))
+            .map(|n| n.eq_ignore_ascii_case("uni-recorder") || n.eq_ignore_ascii_case("uni-recorder.exe"))
+            .unwrap_or(false)
+        || target
+            .window_title
+            .as_deref()
+            .map(|title| title.starts_with("Uni-Recorder"))
             .unwrap_or(false)
 }
 

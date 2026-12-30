@@ -85,11 +85,23 @@ pub fn start() {
 
 pub fn enrich(target: &mut Target, point: Point) {
     if !is_chromium_browser(target) {
+        crate::debuglog::write(format!(
+            "plugin skipped: not recognized as Chromium. process={:?} app={:?} role={:?} name={:?} window={:?}",
+            target.process_name, target.application, target.role, target.name, target.window_title
+        ));
         return;
     }
+    crate::debuglog::write(format!(
+        "plugin query start ({},{}) process={:?} role={:?} name={:?}",
+        point.x, point.y, target.process_name, target.role, target.name
+    ));
     start();
     match hit(point) {
         Ok(dom) => {
+            crate::debuglog::write(format!(
+                "plugin query ok selector={:?} xpath={:?} status={:?}",
+                dom.selector, dom.xpath, dom.status
+            ));
             if target.html_id.is_none() {
                 target.html_id = dom.html_id.clone();
             }
@@ -102,6 +114,7 @@ pub fn enrich(target: &mut Target, point: Point) {
             target.dom = Some(dom);
         }
         Err(err) => {
+            crate::debuglog::write(format!("plugin query failed: {err:#}"));
             target.dom = Some(DomIdentity::unavailable(format!(
                 "Chromium extension did not return a DOM selector: {err}"
             )));
@@ -295,6 +308,27 @@ pub fn run_native_host() -> anyhow::Result<()> {
     let stream = connect_bridge(&info)?;
     let mut socket_reader = BufReader::new(stream.try_clone()?);
     let mut socket_writer = stream;
+    // The host can be blocked reading the browser's stdin. If the recorder
+    // window exits, the bridge socket closes and this process must exit too,
+    // otherwise the executable stays locked.
+    if let Ok(mut watch) = socket_writer.try_clone() {
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            loop {
+                match watch.peek(&mut buf) {
+                    Ok(0) => std::process::exit(0),
+                    Ok(_) => std::thread::sleep(std::time::Duration::from_millis(200)),
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock
+                        || err.kind() == std::io::ErrorKind::TimedOut
+                        || err.kind() == std::io::ErrorKind::Interrupted =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                    Err(_) => std::process::exit(0),
+                }
+            }
+        });
+    }
     let mut stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     loop {
@@ -430,7 +464,13 @@ fn install_windows_registry(exe: &std::path::Path) -> anyhow::Result<()> {
         .join(format!("{HOST_NAME}.json"));
     let _ = exe;
     for key in windows_native_messaging_keys() {
-        let status = std::process::Command::new("reg")
+        let mut command = std::process::Command::new("reg");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let status = command
             .args([
                 "add",
                 key,

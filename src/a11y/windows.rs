@@ -33,6 +33,7 @@ const UIA_TIMEOUT_MS: u32 = 2000;
 
 pub struct WindowsAccessibility {
     status: String,
+    automation: Option<IUIAutomation>,
 }
 
 // COM interfaces are created on the thread that performs the hit test.
@@ -44,11 +45,13 @@ impl WindowsAccessibility {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
         match create_automation() {
-            Ok(_) => Self {
+            Ok(automation) => Self {
                 status: "UI Automation ready (MSAA supplement enabled)".into(),
+                automation: Some(automation),
             },
             Err(err) => Self {
                 status: format!("UI Automation unavailable: {err}; MSAA will be used"),
+                automation: None,
             },
         }
     }
@@ -56,19 +59,52 @@ impl WindowsAccessibility {
 
 impl AccessibilityBackend for WindowsAccessibility {
     fn element_at(&mut self, point: Point) -> Target {
-        let uia = create_automation()
-            .ok()
-            .and_then(|automation| unsafe { uia_at_point(&automation, point).ok() });
-        let msaa = unsafe { msaa_at_point(point).ok() };
+        let started = std::time::Instant::now();
+        if self.automation.is_none() {
+            self.automation = create_automation().ok();
+        }
+        let uia = self
+            .automation
+            .as_ref()
+            .and_then(|automation| unsafe { uia_at_point(automation, point).ok() });
+        let uia_specific = uia.as_ref().is_some_and(|target| {
+            target.name.as_deref().is_some_and(|name| !name.is_empty())
+                || target.automation_id.as_deref().is_some_and(|id| !id.is_empty())
+                || !generic_role(target.role.as_deref())
+        });
+        let msaa = if uia_specific {
+            None
+        } else {
+            unsafe { msaa_at_point(point).ok() }
+        };
         let mut target = match (uia, msaa) {
             (Some(uia), Some(msaa)) => merge_uia_msaa(uia, msaa),
             (Some(uia), None) => uia,
             (None, Some(msaa)) => msaa,
             (None, None) => window_fallback(point),
         };
+        if is_recorder_target(&target) {
+            if let Some(under) = unsafe { target_below_overlay(point) } {
+                target = under;
+            }
+        }
         unsafe {
             enrich_html_from_point(point, &mut target);
         }
+        crate::debuglog::write(format!(
+            "hit ({},{}) {}ms app={:?} process={:?} role={:?} name={:?} window={:?} bounds={:?} chromium={} pid={:?}",
+            point.x,
+            point.y,
+            started.elapsed().as_millis(),
+            target.application,
+            target.process_name,
+            target.role,
+            target.name,
+            target.window_title,
+            target.bounds,
+            crate::browser::is_chromium_browser(&target),
+            target.process_id,
+        ));
         target
     }
 
@@ -388,11 +424,52 @@ unsafe fn uia_states(element: &IUIAutomationElement) -> Vec<String> {
     states
 }
 
+fn is_recorder_target(target: &Target) -> bool {
+    target.process_id == Some(std::process::id())
+        || target.process_name.as_deref().is_some_and(|name| {
+            let name = name.rsplit(['\\', '/']).next().unwrap_or(name);
+            name.eq_ignore_ascii_case("uni-recorder") || name.eq_ignore_ascii_case("uni-recorder.exe")
+        })
+        || target
+            .window_title
+            .as_deref()
+            .is_some_and(|title| title.starts_with("Uni-Recorder"))
+}
+
+unsafe fn target_below_overlay(point: Point) -> Option<Target> {
+    let hwnd = window_below_overlay(point)?;
+    wake_window_accessibility(hwnd);
+    if let Ok(automation) = create_automation() {
+        if let Ok(under) = automation.ElementFromHandle(hwnd) {
+            if let Ok(mut target) = snapshot_uia(&automation, &under, HitTestMethod::UiAutomation) {
+                if let Some(deeper) = deepest_child_at(&automation, &under, point) {
+                    if let Ok(deeper_target) = snapshot_uia(&automation, &deeper, HitTestMethod::UiAutomation) {
+                        target = deeper_target;
+                    }
+                }
+                if !is_recorder_target(&target) {
+                    return Some(target);
+                }
+            }
+        }
+    }
+    msaa_from_window(hwnd, point).ok().filter(|target| !is_recorder_target(target))
+}
+
 unsafe fn msaa_at_point(point: Point) -> windows::core::Result<Target> {
-    let hwnd = WindowFromPoint(POINT {
+    let mut hwnd = WindowFromPoint(POINT {
         x: point.x,
         y: point.y,
     });
+    let mut pid = 0u32;
+    if !hwnd.0.is_null() {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == std::process::id() {
+        if let Some(below) = window_below_overlay(point) {
+            hwnd = below;
+        }
+    }
     if !hwnd.0.is_null() {
         wake_window_accessibility(hwnd);
     }

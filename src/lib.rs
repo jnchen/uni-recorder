@@ -6,9 +6,12 @@
 
 pub mod a11y;
 pub mod browser;
+pub mod capture;
+pub mod debuglog;
 pub mod config;
 pub mod engine;
 pub mod export;
+pub mod highlight;
 pub mod input;
 pub mod merge;
 pub mod model;

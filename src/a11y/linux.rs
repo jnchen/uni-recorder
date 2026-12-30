@@ -93,10 +93,8 @@ impl LinuxAccessibility {
         }
         self.a11y.as_ref()
     }
-}
 
-impl AccessibilityBackend for LinuxAccessibility {
-    fn element_at(&mut self, point: Point) -> Target {
+    fn element_at_inner(&mut self, point: Point) -> Target {
         let window = self.window_at(point);
         let Some(conn) = self.ensure().cloned() else {
             return fallback_from_window(window, point, self.status.clone());
@@ -112,6 +110,27 @@ impl AccessibilityBackend for LinuxAccessibility {
                 )
             }
         }
+    }
+
+}
+
+impl AccessibilityBackend for LinuxAccessibility {
+    fn element_at(&mut self, point: Point) -> Target {
+        let started = std::time::Instant::now();
+        let target = self.element_at_inner(point);
+        crate::debuglog::write(format!(
+            "linux hit ({},{}) {}ms process={:?} role={:?} name={:?} window={:?} bounds={:?} chromium={}",
+            point.x,
+            point.y,
+            started.elapsed().as_millis(),
+            target.process_name,
+            target.role,
+            target.name,
+            target.window_title,
+            target.bounds,
+            crate::browser::is_chromium_browser(&target),
+        ));
+        target
     }
 
     fn focused_element(&mut self) -> Option<Target> {

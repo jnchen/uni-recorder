@@ -28,6 +28,9 @@ pub fn export_session(session: &RecordingSession, directory: &Path) -> anyhow::R
         .with_context(|| format!("create export directory {}", directory.display()))?;
     let mut prepared = session.clone();
     prepared.steps = merge_consecutive_typing(prepared.steps);
+    for step in &mut prepared.steps {
+        crate::capture::copy_step_images(step, directory);
+    }
     let stamp = prepared.started_at.format("%Y%m%d-%H%M%S");
     let json_path = directory.join(format!("uni-recorder-{stamp}.json"));
     let text_path = directory.join(format!("uni-recorder-{stamp}.txt"));
@@ -196,6 +199,12 @@ fn format_step(index: usize, step: &Step) -> String {
     if let Some(note) = &step.note {
         line.push_str(&format!("\n   Note: {note}"));
     }
+    if let Some(path) = &step.screenshot {
+        line.push_str(&format!("\n   Desktop image: {path}"));
+    }
+    if let Some(path) = &step.element_image {
+        line.push_str(&format!("\n   Element image: {path}"));
+    }
     line
 }
 
@@ -285,6 +294,8 @@ mod tests {
             pointer: Some(Point { x: 10, y: 20 }),
             note: None,
             marker: false,
+            screenshot: None,
+            element_image: None,
         });
         session.steps.push(Step {
             id: Uuid::new_v4(),
@@ -297,6 +308,8 @@ mod tests {
             pointer: Some(Point { x: 10, y: 20 }),
             note: None,
             marker: false,
+            screenshot: None,
+            element_image: None,
         });
         session.steps.push(Step {
             id: Uuid::new_v4(),
@@ -309,6 +322,8 @@ mod tests {
             pointer: Some(Point { x: 10, y: 20 }),
             note: Some("save the draft".into()),
             marker: false,
+            screenshot: None,
+            element_image: None,
         });
         session.finish();
         session

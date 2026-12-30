@@ -183,6 +183,14 @@ fn vk_name(vk: u32) -> String {
         other if (0x30..=0x39).contains(&other) || (0x41..=0x5A).contains(&other) => {
             char::from_u32(other).unwrap_or('?').to_string()
         }
+        0xA0 => "Shift_L".into(),
+        0xA1 => "Shift_R".into(),
+        0xA2 => "Control_L".into(),
+        0xA3 => "Control_R".into(),
+        0xA4 => "Alt_L".into(),
+        0xA5 => "Alt_R".into(),
+        0x5B => "Super_L".into(),
+        0x5C => "Super_R".into(),
         other => format!("vk_{other:02X}"),
     }
 }

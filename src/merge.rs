@@ -106,6 +106,8 @@ mod tests {
             pointer: Some(Point { x: 1, y: 1 }),
             note: None,
             marker: false,
+            screenshot: None,
+            element_image: None,
         }
     }
 
@@ -151,6 +153,8 @@ mod tests {
             pointer: None,
             note: None,
             marker: false,
+            screenshot: None,
+            element_image: None,
         };
         let merged = merge_consecutive_typing(vec![
             typed("Search", "a"),

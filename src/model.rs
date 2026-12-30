@@ -333,6 +333,12 @@ pub struct Step {
     pub pointer: Option<Point>,
     pub note: Option<String>,
     pub marker: bool,
+    /// Full desktop image with the target element outlined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot: Option<String>,
+    /// Crop of the target element.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_image: Option<String>,
 }
 
 impl Step {
@@ -345,6 +351,8 @@ impl Step {
             pointer,
             note: None,
             marker: false,
+            screenshot: None,
+            element_image: None,
         }
     }
 
