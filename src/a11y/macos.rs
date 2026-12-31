@@ -287,6 +287,7 @@ unsafe fn snapshot(element: AXUIElementRef, method: HitTestMethod) -> Target {
         html_tag: html_tag.or(subrole),
         html_class,
         dom: None,
+        window_bounds: None,
     };
     target.value = redact_value(&target, value);
     target

@@ -5,7 +5,8 @@ use super::{InputEvent, InputHandle};
 use crate::config::Shortcut;
 use crate::model::{MouseButton, Point};
 use crossbeam_channel::unbounded;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -20,6 +21,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 static SENDER: OnceLock<crossbeam_channel::Sender<InputEvent>> = OnceLock::new();
+static SWALLOW_UP: AtomicBool = AtomicBool::new(false);
+static DEFERRED: Mutex<Option<(MouseButton, Point)>> = Mutex::new(None);
+const REPLAY_MARK: usize = 0x554E_4952;
 
 pub fn start(_record: Shortcut, _annotate: Shortcut) -> anyhow::Result<InputHandle> {
     let (tx, rx) = unbounded();
@@ -52,6 +56,46 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             y: info.pt.y,
         };
         let msg = wparam.0 as u32;
+        if info.dwExtraInfo == REPLAY_MARK {
+            return CallNextHookEx(None, code, wparam, lparam);
+        }
+        let button_down = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
+        let button_up = matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP);
+        let hold = crate::input::recording_active() && crate::input::note_chord_held();
+        if button_down && hold {
+            let button = match msg {
+                WM_RBUTTONDOWN => MouseButton::Right,
+                WM_MBUTTONDOWN => MouseButton::Middle,
+                _ => MouseButton::Left,
+            };
+            if let Ok(mut slot) = DEFERRED.lock() {
+                *slot = Some((button, point));
+            }
+            SWALLOW_UP.store(true, Ordering::SeqCst);
+            if let Some(tx) = SENDER.get() {
+                let _ = tx.send(InputEvent::Button {
+                    button,
+                    pressed: true,
+                    point,
+                });
+            }
+            return LRESULT(1);
+        }
+        if button_up && SWALLOW_UP.swap(false, Ordering::SeqCst) {
+            let button = match msg {
+                WM_RBUTTONUP => MouseButton::Right,
+                WM_MBUTTONUP => MouseButton::Middle,
+                _ => MouseButton::Left,
+            };
+            if let Some(tx) = SENDER.get() {
+                let _ = tx.send(InputEvent::Button {
+                    button,
+                    pressed: false,
+                    point,
+                });
+            }
+            return LRESULT(1);
+        }
         let event = match msg {
             WM_LBUTTONDOWN => Some(InputEvent::Button {
                 button: MouseButton::Left,
@@ -220,5 +264,47 @@ unsafe fn vk_text(vk: u32) -> Option<String> {
         None
     } else {
         Some(text)
+    }
+}
+
+pub fn discard_deferred_click() {
+    if let Ok(mut slot) = DEFERRED.lock() {
+        *slot = None;
+    }
+}
+
+pub fn release_deferred_click() {
+    let pending = DEFERRED.lock().ok().and_then(|mut slot| slot.take());
+    let Some((button, point)) = pending else {
+        return;
+    };
+    unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+            MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
+            MOUSEEVENTF_RIGHTUP, MOUSEINPUT,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+        let _ = SetCursorPos(point.x, point.y);
+        let (down, up) = match button {
+            MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+            MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+            _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        };
+        let make = |flags| INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: REPLAY_MARK,
+                },
+            },
+        };
+        let inputs = [make(down), make(up)];
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
     }
 }

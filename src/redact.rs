@@ -89,6 +89,7 @@ mod tests {
             html_tag: None,
             html_class: None,
             dom: None,
+        window_bounds: None,
         }
     }
 

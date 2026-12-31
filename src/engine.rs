@@ -9,6 +9,7 @@ use crate::voice::{platform_voice, VoiceBackend, VoiceStart};
 use chrono::Utc;
 use parking_lot::Mutex;
 use std::path::Path;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -36,6 +37,24 @@ pub enum EngineCommand {
     Export,
     ExportTo(std::path::PathBuf),
     NewSession,
+    /// Change one setting from the settings screen and save it to config.toml.
+    UpdateSettings(SettingsChange),
+}
+
+#[derive(Debug, Clone)]
+pub enum SettingsChange {
+    /// "zh" or "en".
+    ExportLanguage(String),
+    /// Empty or None restores the default Documents/uni-recorder folder.
+    ExportDir(Option<String>),
+    SpeechPause(f32),
+    /// Milliseconds a recorded query waits for the Chromium extension.
+    DomTimeoutMs(u64),
+    CaptureScreenshots(bool),
+    ExcludeFromCapture(bool),
+    RecordShortcut(String),
+    AnnotateShortcut(String),
+    NoteShortcut(String),
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +81,8 @@ struct AnnotationState {
     saved: bool,
     saved_marker: bool,
     saved_at: Option<Instant>,
+    /// When set, the note belongs to this operation instead of a new marker.
+    step_id: Option<Uuid>,
 }
 
 const ANNOTATION_CONFIRM_HOLD: Duration = Duration::from_millis(1200);
@@ -97,6 +118,12 @@ struct EngineInner {
     /// Hit-testing and browser lookup can outlast key repeat. Ignore Alt+E until
     /// the press that is already being resolved has opened or closed the note.
     annotate_shortcut_busy: bool,
+    /// Note shortcut held while an operation happens opens a note for that operation.
+    note_chord_held: bool,
+    settings_error: Option<String>,
+    typing_wants_note: bool,
+    /// Keys currently held. A later press of the same key before release is auto-repeat.
+    keys_down: HashSet<String>,
     enrich: EnrichQueue,
 }
 
@@ -205,18 +232,22 @@ fn cached_target(inner: &EngineInner, point: Point) -> Option<Target> {
     if target.reliability == crate::model::Reliability::Low {
         return None;
     }
-    let recent = inner.last_hover_sample.is_some_and(|(when, sample)| {
-        when.elapsed() < Duration::from_millis(1500)
-            && (sample.x - point.x).abs() <= 16
-            && (sample.y - point.y).abs() <= 16
-    });
+    // Fast hover snapshots skip tree_path/MSAA/ValuePattern on Windows; force a
+    // full element_at snapshot on actual clicks, scrolls, and annotations.
+    if target.tree_path.is_empty() {
+        return None;
+    }
+    // A recent hover sample can already be the new pointer position while
+    // hover_target is still the previous element. After a page change the
+    // pointer can also land somewhere else without a fresh hit test.
+    // Only reuse the cached element when the click is inside its bounds.
     let inside = target.bounds.is_some_and(|bounds| {
         point.x >= bounds.x - 8
             && point.y >= bounds.y - 8
             && point.x < bounds.x + bounds.width + 8
             && point.y < bounds.y + bounds.height + 8
     });
-    if recent || inside {
+    if inside {
         Some(target)
     } else {
         None
@@ -225,9 +256,10 @@ fn cached_target(inner: &EngineInner, point: Point) -> Option<Target> {
 
 impl Engine {
     pub fn start(config: Config) -> anyhow::Result<Self> {
+        crate::browser::set_recorded_timeout_ms(config.dom_timeout_ms);
         let record = Shortcut::parse(&config.record_shortcut);
         let annotate = Shortcut::parse(&config.annotate_shortcut);
-        let input = start_input_hook(record.clone(), annotate.clone())?;
+        let input = start_input_hook(record, annotate)?;
         crate::browser::start();
         let mut a11y = platform_backend();
         let mut voice = platform_voice();
@@ -256,12 +288,18 @@ impl Engine {
             record_shortcut_at: None,
             annotate_shortcut_at: None,
             annotate_shortcut_busy: false,
+            note_chord_held: false,
+            typing_wants_note: false,
+            keys_down: HashSet::new(),
+            settings_error: None,
             enrich: enrich.clone(),
         }));
 
         let worker = inner.clone();
         let (hover_req_tx, hover_req_rx) = crossbeam_channel::unbounded::<Point>();
         let (hover_res_tx, hover_res_rx) = crossbeam_channel::unbounded::<(Point, Target)>();
+        let (hover_dom_tx, hover_dom_rx) = crossbeam_channel::unbounded::<(Point, Target)>();
+        let hover_res_dom = hover_res_tx.clone();
         thread::Builder::new()
             .name("uni-recorder-hover".into())
             .spawn(move || {
@@ -270,12 +308,47 @@ impl Engine {
                     while let Ok(next) = hover_req_rx.try_recv() {
                         point = next;
                     }
-                    let mut target = hover_a11y.element_at(point);
+                    let mut target = hover_a11y.hover_element_at(point);
                     if is_own_window(&target) {
                         target = Target::unavailable("pointer is over the recorder overlay", Some(point));
+                        if hover_res_tx.send((point, target)).is_err() {
+                            break;
+                        }
+                        continue;
                     }
-                    if hover_res_tx.send((point, target)).is_err() {
+                    if crate::browser::is_chromium_browser(&target) {
+                        // UIA/MSAA often names the document/pane first. Hide that
+                        // oversized box until the extension returns DOM bounds.
+                        if coarse_web_container(&target) {
+                            target.bounds = None;
+                        }
+                        // Publish accessibility immediately. DOM enrichment runs on
+                        // a side thread so a slow or timed-out plugin query cannot
+                        // stall the next hover sample.
+                        if hover_res_tx.send((point, target.clone())).is_err() {
+                            break;
+                        }
+                        let _ = hover_dom_tx.send((point, target));
+                    } else if hover_res_tx.send((point, target)).is_err() {
                         break;
+                    }
+                }
+            })?;
+        thread::Builder::new()
+            .name("uni-recorder-hover-dom".into())
+            .spawn(move || {
+                while let Ok(mut item) = hover_dom_rx.recv() {
+                    while let Ok(next) = hover_dom_rx.try_recv() {
+                        item = next;
+                    }
+                    let (point, mut target) = item;
+                    crate::browser::enrich_hover(&mut target, point);
+                    // Only push an update when the extension improved the target.
+                    // A failed hover query must not clear the accessibility result.
+                    if target.dom.is_some() || target.bounds.is_some() {
+                        if hover_res_dom.send((point, target)).is_err() {
+                            break;
+                        }
                     }
                 }
             })?;
@@ -291,8 +364,6 @@ impl Engine {
                                 &worker,
                                 &mut *a11y,
                                 &mut *voice,
-                                &record,
-                                &annotate,
                                 &enrich,
                                 &enrich_rx,
                                 event,
@@ -302,8 +373,6 @@ impl Engine {
                                     &worker,
                                     &mut *a11y,
                                     &mut *voice,
-                                    &record,
-                                    &annotate,
                                     &enrich,
                                     &enrich_rx,
                                     event,
@@ -318,9 +387,10 @@ impl Engine {
                     tick_annotation_hold(&worker);
                     tick_pointer(&worker, &mut *a11y);
                     drain_hover(&worker, &hover_res_rx);
-                    if input.events.is_empty() {
-                        request_hover(&worker, &hover_req_tx);
-                    }
+                    // Always sample hover. PointerMoved keeps the input queue
+                    // non-empty while the mouse moves, so gating on is_empty()
+                    // skipped hit-testing exactly when the highlight must follow.
+                    request_hover(&worker, &hover_req_tx);
                 }
             })?;
 
@@ -366,6 +436,20 @@ impl Engine {
             last_export: inner.last_export.clone(),
             record_shortcut: inner.config.record_shortcut.clone(),
             annotate_shortcut: inner.config.annotate_shortcut.clone(),
+            note_shortcut: inner.config.note_shortcut.clone(),
+            export_language: if inner.config.export_in_chinese() {
+                "zh".into()
+            } else {
+                "en".into()
+            },
+            export_dir: inner.config.export_dir.clone(),
+            export_directory: inner.config.export_directory().display().to_string(),
+            speech_pause_secs: inner.config.speech_pause_secs,
+            config_path: crate::config::config_path().display().to_string(),
+            settings_error: inner.settings_error.clone(),
+            dom_timeout_ms: inner.config.dom_timeout_ms,
+            capture_screenshots: inner.config.capture_screenshots,
+            exclude_from_capture: inner.config.exclude_from_capture,
         }
     }
 
@@ -404,7 +488,7 @@ impl Engine {
                         EngineCommand::ExportTo(path) => path.clone(),
                         _ => inner.config.export_directory(),
                     };
-                    match export_session(session, Path::new(&dir)) {
+                    match export_session(session, Path::new(&dir), inner.config.export_in_chinese()) {
                         Ok(paths) => {
                             inner.status = format!(
                                 "Exported {} and {}",
@@ -424,6 +508,61 @@ impl Engine {
                     "Ready. Press {} to record.",
                     inner.config.record_shortcut
                 );
+            }
+            EngineCommand::UpdateSettings(change) => {
+                let mut config = inner.config.reload_for_update();
+                match change {
+                    SettingsChange::ExportLanguage(language) => {
+                        config.export_language = if language.trim().eq_ignore_ascii_case("en") {
+                            "en".into()
+                        } else {
+                            "zh".into()
+                        };
+                    }
+                    SettingsChange::ExportDir(dir) => {
+                        config.export_dir = dir
+                            .map(|dir| dir.trim().to_string())
+                            .filter(|dir| !dir.is_empty());
+                    }
+                    SettingsChange::SpeechPause(secs) => {
+                        if secs.is_finite() {
+                            config.speech_pause_secs = secs.clamp(0.4, 10.0);
+                        }
+                    }
+                    SettingsChange::DomTimeoutMs(ms) => {
+                        config.dom_timeout_ms = ms.clamp(
+                            crate::config::DOM_TIMEOUT_MIN_MS,
+                            crate::config::DOM_TIMEOUT_MAX_MS,
+                        );
+                    }
+                    SettingsChange::CaptureScreenshots(on) => {
+                        config.capture_screenshots = on;
+                    }
+                    SettingsChange::ExcludeFromCapture(on) => {
+                        config.exclude_from_capture = on;
+                    }
+                    SettingsChange::RecordShortcut(spec) => {
+                        let trimmed = spec.trim().to_string();
+                        if Shortcut::is_valid_spec(&trimmed) {
+                            config.record_shortcut = trimmed.to_ascii_lowercase();
+                        }
+                    }
+                    SettingsChange::AnnotateShortcut(spec) => {
+                        let trimmed = spec.trim().to_string();
+                        if Shortcut::is_valid_spec(&trimmed) {
+                            config.annotate_shortcut = trimmed.to_ascii_lowercase();
+                        }
+                    }
+                    SettingsChange::NoteShortcut(spec) => {
+                        let trimmed = spec.trim().to_string();
+                        if Shortcut::is_valid_spec(&trimmed) {
+                            config.note_shortcut = trimmed.to_ascii_lowercase();
+                        }
+                    }
+                }
+                crate::browser::set_recorded_timeout_ms(config.dom_timeout_ms);
+                inner.settings_error = config.save().err().map(|err| format!("{err:#}"));
+                inner.config = config;
             }
         }
     }
@@ -448,14 +587,26 @@ pub struct EngineView {
     pub last_export: Option<ExportPaths>,
     pub record_shortcut: String,
     pub annotate_shortcut: String,
+    pub note_shortcut: String,
+    /// "zh" unless the config says "en".
+    pub export_language: String,
+    /// Configured export folder, or None for the default.
+    pub export_dir: Option<String>,
+    /// Folder exports go to when no folder is picked in the dialog.
+    pub export_directory: String,
+    pub speech_pause_secs: f32,
+    pub config_path: String,
+    /// Why the last settings change could not be written, if it failed.
+    pub settings_error: Option<String>,
+    pub dom_timeout_ms: u64,
+    pub capture_screenshots: bool,
+    pub exclude_from_capture: bool,
 }
 
 fn handle_input(
     engine: &Arc<Mutex<EngineInner>>,
     a11y: &mut dyn AccessibilityBackend,
     voice: &mut dyn VoiceBackend,
-    record: &Shortcut,
-    annotate: &Shortcut,
     enrich: &EnrichQueue,
     enrich_rx: &crossbeam_channel::Receiver<EnrichDone>,
     event: InputEvent,
@@ -496,6 +647,9 @@ fn handle_input(
             let step_id = step.id;
             push_step(&mut inner, step);
             inner.enrich.spawn_step(step_id, target, point);
+            if inner.note_chord_held {
+                open_note_for_step(&mut inner, step_id);
+            }
         }
         InputEvent::Scroll {
             delta_x,
@@ -516,6 +670,10 @@ fn handle_input(
             if inner.mode != EngineMode::Recording {
                 return;
             }
+            // Precision touchpads can emit wheel messages that round to no movement.
+            if delta_x == 0 && delta_y == 0 {
+                return;
+            }
             if is_own_window(&target) {
                 return;
             }
@@ -527,6 +685,9 @@ fn handle_input(
             let step_id = step.id;
             push_step(&mut inner, step);
             inner.enrich.spawn_step(step_id, target, point);
+            if inner.note_chord_held {
+                open_note_for_step(&mut inner, step_id);
+            }
         }
         InputEvent::Key {
             key,
@@ -537,15 +698,56 @@ fn handle_input(
             alt,
             meta,
         } => {
+            let (record, annotate, note) = {
+                let inner = engine.lock();
+                (
+                    Shortcut::parse(&inner.config.record_shortcut),
+                    Shortcut::parse(&inner.config.annotate_shortcut),
+                    Shortcut::parse(&inner.config.note_shortcut),
+                )
+            };
             let normalized = normalize_key(&key);
             if !pressed {
                 let mut inner = engine.lock();
+                inner.keys_down.remove(&normalized);
                 if normalized == record.key {
                     inner.record_shortcut_held = false;
                 }
                 if normalized == annotate.key {
                     inner.annotate_shortcut_held = false;
                 }
+                // End the held note chord when the key or a required modifier lifts.
+                if inner.note_chord_held
+                    && note.chord_released(&normalized, ctrl, shift, alt, meta)
+                {
+                    inner.note_chord_held = false;
+                    crate::input::set_note_chord_held(false);
+                }
+                return;
+            }
+            let repeat = {
+                let mut inner = engine.lock();
+                !inner.keys_down.insert(normalized.clone())
+            };
+            if repeat {
+                let produces_text = matches!(
+                    classify_key(&key, text.as_deref(), ctrl, shift, alt, meta),
+                    KeyClass::Text(_)
+                );
+                // Holding a character key repeats typed characters. Holding any
+                // other key must not create another recorded step.
+                if !produces_text {
+                    return;
+                }
+            }
+            if engine.lock().mode == EngineMode::Recording {
+                crate::debuglog::write(format!(
+                    "key press key={key} repeat={repeat} text={text:?} ctrl={ctrl} shift={shift} alt={alt} meta={meta}"
+                ));
+            }
+            if note.matches(ctrl, shift, alt, meta, &normalized) {
+                engine.lock().note_chord_held = true;
+                crate::input::set_note_chord_held(true);
                 return;
             }
             if record.matches(ctrl, shift, alt, meta, &normalized) {
@@ -618,7 +820,7 @@ fn handle_input(
             }
             // Modifier presses are not typing. Looking up the focused element here
             // stalls Alt+R and Alt+E behind a slow accessibility query.
-            if is_modifier_key(&key) {
+            if is_modifier_key(&key) || is_non_action_key(&key) {
                 return;
             }
             drop(inner);
@@ -632,6 +834,10 @@ fn handle_input(
             }
             match classify_key(&key, text.as_deref(), ctrl, shift, alt, meta) {
                 KeyClass::Text(chars) => append_typing(&mut inner, target, chars),
+                KeyClass::Named(name) if is_ime_process_key(&name) => {
+                    // Windows IME reports VK_PROCESSKEY while composing. That is
+                    // not a finished keystroke, and recording it splits one input.
+                }
                 KeyClass::Named(name) => {
                     if name.eq_ignore_ascii_case("BackSpace") {
                         if let Some(buf) = inner.typing.as_mut() {
@@ -652,6 +858,9 @@ fn handle_input(
                     let step_id = step.id;
                     push_step(&mut inner, step);
                     inner.enrich.spawn_step(step_id, target, pointer);
+                    if inner.note_chord_held {
+                        open_note_for_step(&mut inner, step_id);
+                    }
                 }
                 KeyClass::Shortcut(chord) => {
                     flush_typing(&mut inner);
@@ -660,6 +869,9 @@ fn handle_input(
                     let step_id = step.id;
                     push_step(&mut inner, step);
                     inner.enrich.spawn_step(step_id, target, pointer);
+                    if inner.note_chord_held {
+                        open_note_for_step(&mut inner, step_id);
+                    }
                 }
             }
         }
@@ -729,8 +941,18 @@ fn request_hover(engine: &Arc<Mutex<EngineInner>>, hover_req: &crossbeam_channel
             return;
         }
         let hover = inner.hover;
+        let has_target = inner.hover_target.is_some();
+        // Poll about every 33 ms when the pointer moves. Same-point
+        // rechecks wait ~250 ms once a target is known, so hit-testing is not
+        // hammered while the pointer rests.
         let stale = inner.last_hover_sample.is_none_or(|(when, point)| {
-            point != hover || when.elapsed() >= Duration::from_millis(90)
+            if point != hover {
+                when.elapsed() >= Duration::from_millis(33)
+            } else if has_target {
+                when.elapsed() >= Duration::from_millis(250)
+            } else {
+                when.elapsed() >= Duration::from_millis(33)
+            }
         });
         if !stale {
             return;
@@ -743,28 +965,35 @@ fn request_hover(engine: &Arc<Mutex<EngineInner>>, hover_req: &crossbeam_channel
 }
 
 fn drain_hover(engine: &Arc<Mutex<EngineInner>>, hover_res: &crossbeam_channel::Receiver<(Point, Target)>) {
-    let mut latest = None;
+    // Apply every completed sample that still matches the current pointer, in
+    // order. A late DOM enrichment must not overwrite a newer accessibility hit
+    // after the pointer has moved, but while the pointer rests the newest
+    // matching result (a11y, then DOM) should win.
+    let mut results = Vec::new();
     while let Ok(result) = hover_res.try_recv() {
-        latest = Some(result);
+        results.push(result);
     }
-    let Some((sample, target)) = latest else {
+    if results.is_empty() {
         return;
-    };
+    }
     let mut inner = engine.lock();
     if inner.mode != EngineMode::Recording {
         return;
     }
-    // Ignore a result for a point the pointer has already left.
-    if (inner.hover.x - sample.x).abs() > 12 || (inner.hover.y - sample.y).abs() > 12 {
-        return;
+    for (sample, target) in results {
+        // Ignore a result for a point the pointer has already left.
+        if (inner.hover.x - sample.x).abs() > 12 || (inner.hover.y - sample.y).abs() > 12 {
+            continue;
+        }
+        inner.hover_target = if target.reliability == crate::model::Reliability::Low
+            && target.bounds.is_none()
+        {
+            None
+        } else {
+            Some(target)
+        };
+        inner.last_hover_sample = Some((Instant::now(), sample));
     }
-    inner.hover_target = if target.reliability == crate::model::Reliability::Low && target.bounds.is_none()
-    {
-        None
-    } else {
-        Some(target)
-    };
-    inner.last_hover_sample = Some((Instant::now(), sample));
 }
 
 fn tick_annotation_hold(engine: &Arc<Mutex<EngineInner>>) {
@@ -787,6 +1016,7 @@ fn toggle_record(inner: &mut EngineInner) {
             inner.typing = None;
             inner.annotation = None;
             inner.mode = EngineMode::Recording;
+            crate::input::set_recording_active(true);
             inner.hover_target = None;
             inner.last_hover_sample = None;
             inner.status = "Recording. Operate normally. Annotation shortcut adds a note.".into();
@@ -807,6 +1037,8 @@ fn toggle_record(inner: &mut EngineInner) {
                 session.finish();
             }
             inner.mode = EngineMode::Review;
+            crate::input::set_recording_active(false);
+            crate::input::discard_deferred_click();
             inner.status = "Recording stopped. Review, edit, then export.".into();
         }
     }
@@ -843,6 +1075,7 @@ fn begin_or_finish_annotation(
         saved: false,
         saved_marker: false,
         saved_at: None,
+        step_id: None,
     });
     inner.mode = EngineMode::Annotating;
     inner.status = "Annotation: type a note and press Enter, or speak. Empty confirm stores a marker.".into();
@@ -949,6 +1182,38 @@ fn is_modifier_key(key: &str) -> bool {
     )
 }
 
+
+
+fn open_note_for_step(inner: &mut EngineInner, step_id: Uuid) {
+    if inner.mode != EngineMode::Recording {
+        return;
+    }
+    let Some(step) = inner
+        .session
+        .as_ref()
+        .and_then(|session| session.steps.iter().find(|step| step.id == step_id))
+    else {
+        return;
+    };
+    let target = step.target.clone();
+    let pointer = step.pointer.unwrap_or(inner.hover);
+    inner.annotation = Some(AnnotationState {
+        target,
+        pointer,
+        draft: String::new(),
+        last_voice_change: None,
+        voice_active: false,
+        heard_voice: false,
+        saved: false,
+        saved_marker: false,
+        saved_at: None,
+        step_id: Some(step_id),
+    });
+    inner.mode = EngineMode::Annotating;
+    inner.status = "Annotation: type a note and press Enter, or speak.".into();
+    crate::input::set_annotation_capture(true);
+}
+
 fn commit_annotation(inner: &mut EngineInner, confirm: bool) {
     if inner.annotation.as_ref().is_some_and(|annotation| annotation.saved) {
         return;
@@ -963,6 +1228,31 @@ fn commit_annotation(inner: &mut EngineInner, confirm: bool) {
     let marker = note.is_empty();
     let target = annotation.target.clone();
     let pointer = annotation.pointer;
+    let for_step = annotation.step_id;
+    if let Some(step_id) = for_step {
+        if let Some(step) = inner.session.as_mut().and_then(|session| {
+            session.steps.iter_mut().find(|step| step.id == step_id)
+        }) {
+            if !note.is_empty() {
+                step.note = Some(note);
+            }
+        }
+        if confirm {
+            annotation.saved = true;
+            annotation.saved_marker = false;
+            annotation.saved_at = Some(Instant::now());
+            annotation.voice_active = false;
+            inner.status = "Note saved.".into();
+            return;
+        }
+        inner.annotation = None;
+        inner.mode = EngineMode::Recording;
+        inner.status = "Recording.".into();
+        inner.suppress_confirm_until = Some(Instant::now() + Duration::from_millis(450));
+        crate::input::set_annotation_capture(false);
+        crate::input::release_deferred_click();
+        return;
+    }
     let mut step = Step::new(Action::Marker, target, Some(pointer));
     if marker {
         step.marker = true;
@@ -994,7 +1284,14 @@ fn commit_annotation(inner: &mut EngineInner, confirm: bool) {
 }
 
 fn finish_annotation_hold(inner: &mut EngineInner) {
+    let release = inner
+        .annotation
+        .as_ref()
+        .is_some_and(|annotation| annotation.step_id.is_some() && annotation.saved);
     inner.annotation = None;
+    if release {
+        crate::input::release_deferred_click();
+    }
     if inner.mode == EngineMode::Annotating {
         inner.mode = EngineMode::Recording;
         inner.status = "Recording.".into();
@@ -1007,6 +1304,13 @@ fn cancel_annotation(inner: &mut EngineInner) {
     if inner.annotation.as_ref().is_some_and(|annotation| annotation.saved) {
         finish_annotation_hold(inner);
         return;
+    }
+    if inner
+        .annotation
+        .as_ref()
+        .is_some_and(|annotation| annotation.step_id.is_some())
+    {
+        crate::input::discard_deferred_click();
     }
     inner.annotation = None;
     if inner.mode == EngineMode::Annotating {
@@ -1070,9 +1374,12 @@ fn typing_target(a11y: &mut dyn AccessibilityBackend, inner: &EngineInner) -> Ta
 }
 
 fn append_typing(inner: &mut EngineInner, target: Target, chars: String) {
+    if inner.note_chord_held {
+        inner.typing_wants_note = true;
+    }
     let (text, redacted) = redact_typed_text(&target, &chars);
     if let Some(buf) = inner.typing.as_mut() {
-        if buf.target.identity_key() == target.identity_key() && buf.redacted == redacted {
+        if buf.target.same_typing_field(&target) && buf.redacted == redacted {
             if !redacted {
                 buf.text.push_str(&text);
             }
@@ -1116,10 +1423,16 @@ fn flush_typing(inner: &mut EngineInner) {
     let step_id = step.id;
     push_step(inner, step);
     inner.enrich.spawn_step(step_id, target, point);
+    if inner.typing_wants_note {
+        inner.typing_wants_note = false;
+        open_note_for_step(inner, step_id);
+    }
 }
 
 fn push_step(inner: &mut EngineInner, mut step: Step) {
-    crate::capture::attach_step_images(&mut step);
+    if inner.config.capture_screenshots {
+        crate::capture::attach_step_images(&mut step);
+    }
     if let Some(session) = inner.session.as_mut() {
         session.steps.push(step);
     }
@@ -1142,6 +1455,29 @@ fn double_click_count(inner: &mut EngineInner, button: MouseButton, point: Point
     };
     inner.last_click = Some((now, button, point));
     count
+}
+
+fn coarse_web_container(target: &Target) -> bool {
+    let role = target.role.as_deref().unwrap_or("").to_ascii_lowercase();
+    matches!(
+        role.as_str(),
+        "document"
+            | "pane"
+            | "window"
+            | "client"
+            | "group"
+            | "custom"
+            | "web area"
+            | "rootwebarea"
+            | "section"
+            | "article"
+            | "panel"
+            | "filler"
+            | "scroll pane"
+            | "text frame"
+            | "landing"
+            | "webpage"
+    ) || target.bounds.is_some_and(|bounds| bounds.area() > 200_000)
 }
 
 fn is_own_window(target: &Target) -> bool {
@@ -1183,4 +1519,17 @@ fn modifier_list(ctrl: bool, shift: bool, alt: bool, meta: bool) -> Vec<String> 
 pub fn finalize_steps(session: &mut RecordingSession) {
     session.steps = merge_consecutive_typing(std::mem::take(&mut session.steps));
     session.ended_at = Some(Utc::now());
+}
+
+fn is_ime_process_key(name: &str) -> bool {
+    name.eq_ignore_ascii_case("vk_E5") || name.eq_ignore_ascii_case("Process")
+}
+
+/// Keys that change keyboard state but are not an operation on the page.
+fn is_non_action_key(key: &str) -> bool {
+    matches!(
+        normalize_key(key).as_str(),
+        "vk_14" | "vk_90" | "vk_91" | "vk_15" | "vk_19" | "vk_1c" | "vk_1d" | "vk_1f"
+            | "capslock" | "numlock" | "scrolllock"
+    )
 }

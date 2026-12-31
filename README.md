@@ -179,10 +179,13 @@ Created on first launch at:
 ```toml
 record_shortcut = "alt+r"
 annotate_shortcut = "alt+e"
+note_shortcut = "f8"
 speech_pause_secs = 1.4
 ```
 
 Escape cancels an open annotation without storing a marker.
+
+Hold `note_shortcut` (default `f8`, or a chord such as `ctrl+alt+n`) while clicking or typing to attach a note to that operation. Shortcuts can also be changed on the in-app settings page and apply immediately.
 
 If a config still has the previous defaults `ctrl+shift+f9` and `ctrl+shift+f10`, Uni-Recorder rewrites those two values to `alt+r` and `alt+e`. A shortcut you changed yourself is kept.
 

@@ -30,6 +30,23 @@
     return { x: cssX - origin.x, y: cssY - origin.y, dpr };
   }
 
+  function screenBounds(node, origin) {
+    if (!node || !node.getBoundingClientRect) return null;
+    const r = node.getBoundingClientRect();
+    const dpr = origin.dpr || 1;
+    const devicePixels = linuxChrome() || navigator.userAgent.includes("Windows");
+    const mul = devicePixels ? dpr : 1;
+    const width = Math.round(r.width * mul);
+    const height = Math.round(r.height * mul);
+    if (width < 1 || height < 1) return null;
+    return {
+      x: Math.round((origin.x + r.left) * mul),
+      y: Math.round((origin.y + r.top) * mul),
+      width,
+      height,
+    };
+  }
+
   function deepElementFromPoint(x, y) {
     let node = document.elementFromPoint(x, y);
     const hosts = [];
@@ -114,6 +131,7 @@
         iframe_src: hit.node.getAttribute("src") || hit.node.src || null,
         iframe_index: sameSrcIndex(hit.node),
         content_origin: frameContentOrigin(hit.node, origin),
+        bounds: screenBounds(hit.node, origin),
         shadow_path: shadowPath,
         origin,
         url: location.href,
@@ -132,6 +150,7 @@
       xpath_limitation: archived.limitation,
       shadow_path: shadowPath,
       closed_shadow: hit.closed,
+      bounds: screenBounds(hit.node, origin),
       origin,
       url: location.href,
       ...describe(hit.node),

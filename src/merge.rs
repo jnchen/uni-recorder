@@ -49,7 +49,7 @@ fn can_merge(previous: &Step, next: &Step) -> bool {
             },
         ) => {
             prev_redacted == next_redacted
-                && previous.target.identity_key() == next.target.identity_key()
+                && previous.target.same_typing_field(&next.target)
                 && next.note.is_none()
                 && !next.marker
         }
@@ -91,6 +91,7 @@ mod tests {
             html_tag: None,
             html_class: None,
             dom: None,
+        window_bounds: None,
         }
     }
 

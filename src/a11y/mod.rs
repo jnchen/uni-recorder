@@ -12,6 +12,13 @@ pub trait AccessibilityBackend: Send {
     /// Identify the deepest accessible element at a screen point.
     fn element_at(&mut self, point: Point) -> Target;
 
+    /// Lightweight element lookup used for live hover highlighting.
+    /// Defaults to `element_at`; platforms with expensive full snapshots
+    /// override this to avoid stalling the hover loop.
+    fn hover_element_at(&mut self, point: Point) -> Target {
+        self.element_at(point)
+    }
+
     /// Identify the currently focused element, if the platform exposes one.
     fn focused_element(&mut self) -> Option<Target>;
 

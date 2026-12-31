@@ -33,6 +33,7 @@ fn target(name: &str) -> Target {
         html_tag: None,
         html_class: None,
         dom: None,
+        window_bounds: None,
     }
 }
 
@@ -47,6 +48,8 @@ fn type_step(name: &str, text: &str) -> Step {
         target: target(name),
         pointer: Some(Point { x: 8, y: 9 }),
         note: None,
+        screenshot: None,
+        element_image: None,
         marker: false,
     }
 }
@@ -81,6 +84,8 @@ fn export_contains_prompt_element_identity_and_merged_text() {
             target: target("Save"),
             pointer: Some(Point { x: 40, y: 50 }),
             note: Some("this matters".into()),
+            screenshot: None,
+            element_image: None,
             marker: true,
         },
     ];
@@ -132,6 +137,7 @@ fn export_contains_prompt_element_identity_and_merged_text() {
         html_tag: Some("button".into()),
         html_class: Some("primary".into()),
         limitation: None,
+        bounds: None,
     });
     let mut browser_session = RecordingSession::new("test");
     browser_session.steps.push(Step {
@@ -144,6 +150,8 @@ fn export_contains_prompt_element_identity_and_merged_text() {
         target: browser,
         pointer: Some(Point { x: 4, y: 5 }),
         note: None,
+        screenshot: None,
+        element_image: None,
         marker: false,
     });
     let browser_text = render_readable(&browser_session);

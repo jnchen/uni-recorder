@@ -15,6 +15,17 @@ short selector inside the innermost frame. The absolute XPath is an archival cop
 application exposed no accessibility tree. Do not invent credentials: password fields are redacted. \
 If a step has a user note, treat that note as the intent of the step.";
 
+
+pub const AI_PROMPT_PREFIX_ZH: &str = "\
+下面是一份从用户真实操作中记录的桌面操作日志。\
+请生成能够复现这些步骤的自动化脚本或确定性流程。\
+优先使用元素身份（应用、窗口标题、角色、名称或标签、automation id、树路径、\
+HTML id/tag/class、iframe 框架链、DOM 选择器，以及留档用的绝对 XPath），不要优先使用屏幕坐标。\
+对于浏览器步骤，从顶层页面沿框架链进入每一层 iframe，再在最内层框架中使用短选择器。\
+绝对 XPath 是同一节点或 iframe 的留档副本。只有当步骤被标为可靠性较低，或应用没有暴露无障碍树时，才使用坐标。\
+不要编造凭据：密码字段已经脱敏。\
+如果某一步有用户备注，把该备注当作这一步的意图。";
+
 #[derive(Debug, Serialize)]
 struct ExportDocument<'a> {
     version: u32,
@@ -23,7 +34,11 @@ struct ExportDocument<'a> {
 }
 
 /// Merge typing, then write JSON and a readable step list next to each other.
-pub fn export_session(session: &RecordingSession, directory: &Path) -> anyhow::Result<ExportPaths> {
+pub fn export_session(
+    session: &RecordingSession,
+    directory: &Path,
+    chinese: bool,
+) -> anyhow::Result<ExportPaths> {
     fs::create_dir_all(directory)
         .with_context(|| format!("create export directory {}", directory.display()))?;
     let mut prepared = session.clone();
@@ -34,8 +49,8 @@ pub fn export_session(session: &RecordingSession, directory: &Path) -> anyhow::R
     let stamp = prepared.started_at.format("%Y%m%d-%H%M%S");
     let json_path = directory.join(format!("uni-recorder-{stamp}.json"));
     let text_path = directory.join(format!("uni-recorder-{stamp}.txt"));
-    fs::write(&json_path, render_json(&prepared)?)?;
-    fs::write(&text_path, render_readable(&prepared))?;
+    fs::write(&json_path, render_json_lang(&prepared, chinese)?)?;
+    fs::write(&text_path, render_readable_lang(&prepared, chinese))?;
     Ok(ExportPaths {
         json: json_path,
         readable: text_path,
@@ -49,43 +64,62 @@ pub struct ExportPaths {
 }
 
 pub fn render_json(session: &RecordingSession) -> anyhow::Result<String> {
+    render_json_lang(session, false)
+}
+
+pub fn render_json_lang(session: &RecordingSession, chinese: bool) -> anyhow::Result<String> {
     let mut prepared = session.clone();
     prepared.steps = merge_consecutive_typing(prepared.steps);
     let doc = ExportDocument {
         version: 1,
-        prompt: AI_PROMPT_PREFIX,
+        prompt: if chinese { AI_PROMPT_PREFIX_ZH } else { AI_PROMPT_PREFIX },
         session: &prepared,
     };
     Ok(serde_json::to_string_pretty(&doc)?)
 }
 
 pub fn render_readable(session: &RecordingSession) -> String {
+    render_readable_lang(session, false)
+}
+
+pub fn render_readable_lang(session: &RecordingSession, chinese: bool) -> String {
     let mut prepared = session.clone();
     prepared.steps = merge_consecutive_typing(prepared.steps);
     let mut out = String::new();
-    out.push_str(AI_PROMPT_PREFIX);
+    out.push_str(if chinese { AI_PROMPT_PREFIX_ZH } else { AI_PROMPT_PREFIX });
     out.push_str("\n\n");
-    out.push_str(&format!(
-        "Session {} on {} started {}\n",
-        prepared.id, prepared.platform, prepared.started_at
-    ));
+    if chinese {
+        out.push_str(&format!(
+            "会话 {}，系统 {}，开始于 {}\n",
+            prepared.id, prepared.platform, prepared.started_at
+        ));
+    } else {
+        out.push_str(&format!(
+            "Session {} on {} started {}\n",
+            prepared.id, prepared.platform, prepared.started_at
+        ));
+    }
     if let Some(ended) = prepared.ended_at {
-        out.push_str(&format!("Ended {ended}\n"));
+        if chinese {
+            out.push_str(&format!("结束于 {ended}\n"));
+        } else {
+            out.push_str(&format!("Ended {ended}\n"));
+        }
     }
     out.push('\n');
     if prepared.steps.is_empty() {
-        out.push_str("(no steps recorded)\n");
+        out.push_str(if chinese { "（没有记录到步骤）\n" } else { "(no steps recorded)\n" });
         return out;
     }
     for (index, step) in prepared.steps.iter().enumerate() {
-        out.push_str(&format_step(index + 1, step));
+        out.push_str(&format_step(index + 1, step, chinese));
         out.push('\n');
     }
     out
 }
 
-fn format_step(index: usize, step: &Step) -> String {
-    let mut line = format!("{index}. {}", describe_action(step));
+fn format_step(index: usize, step: &Step, chinese: bool) -> String {
+    let mut line = format!("{index}. {}", describe_action(step, chinese));
     let target = &step.target;
     let mut details = Vec::new();
     if let Some(app) = &target.application {
@@ -194,21 +228,158 @@ fn format_step(index: usize, step: &Step) -> String {
     line.push_str("\n   ");
     line.push_str(&details.join("; "));
     if step.marker {
-        line.push_str("\n   Marker: this element matters.");
+        line.push_str(if chinese {
+            "\n   标记：这个元素需要关注。"
+        } else {
+            "\n   Marker: this element matters."
+        });
     }
     if let Some(note) = &step.note {
-        line.push_str(&format!("\n   Note: {note}"));
+        if chinese {
+            line.push_str(&format!("\n   备注：{note}"));
+        } else {
+            line.push_str(&format!("\n   Note: {note}"));
+        }
     }
     if let Some(path) = &step.screenshot {
-        line.push_str(&format!("\n   Desktop image: {path}"));
+        if chinese {
+            line.push_str(&format!("\n   桌面截图：{path}"));
+        } else {
+            line.push_str(&format!("\n   Desktop image: {path}"));
+        }
     }
     if let Some(path) = &step.element_image {
-        line.push_str(&format!("\n   Element image: {path}"));
+        if chinese {
+            line.push_str(&format!("\n   元素截图：{path}"));
+        } else {
+            line.push_str(&format!("\n   Element image: {path}"));
+        }
     }
     line
 }
 
-fn describe_action(step: &Step) -> String {
+
+fn describe_action_zh(step: &Step) -> String {
+    let label = label_zh(&step.target);
+    match &step.action {
+        Action::Click { button, count } => {
+            let verb = if *count >= 2 { "双击" } else { "单击" };
+            format!("在 {label} 上{verb}{}", button_zh(*button))
+        }
+        Action::Type { text, redacted } => {
+            if *redacted {
+                format!("在 {label} 中输入 [已隐藏]")
+            } else {
+                format!("在 {label} 中输入 {text:?}")
+            }
+        }
+        Action::Key { key, modifiers } => {
+            if modifiers.is_empty() {
+                format!("在 {label} 上按下 {}", key_zh(key))
+            } else {
+                let mods = modifiers.iter().map(|item| key_zh(item)).collect::<Vec<_>>().join("+");
+                format!("在 {label} 上按下 {mods}+{}", key_zh(key))
+            }
+        }
+        Action::Shortcut { chord } => {
+            let chord = chord.split('+').map(key_zh).collect::<Vec<_>>().join("+");
+            format!("在 {label} 中使用快捷键 {chord}")
+        }
+        Action::Scroll { delta_x, delta_y } => {
+            format!("在 {label} 上滚动 ({delta_x}, {delta_y})")
+        }
+        Action::Marker => format!("标记 {label}"),
+    }
+}
+
+fn label_zh(target: &crate::model::Target) -> String {
+    let role = role_zh(target.role.as_deref().unwrap_or("element"));
+    let name = target
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            target
+                .automation_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        });
+    match name {
+        Some(name) => format!("{role} \"{name}\""),
+        None => role.to_string(),
+    }
+}
+
+fn button_zh(button: crate::model::MouseButton) -> &'static str {
+    match button {
+        crate::model::MouseButton::Left => "左键",
+        crate::model::MouseButton::Right => "右键",
+        crate::model::MouseButton::Middle => "中键",
+        crate::model::MouseButton::Other(_) => "其他键",
+    }
+}
+
+fn key_zh(key: &str) -> String {
+    match key {
+        "Return" | "Enter" | "KP_Enter" => "回车".into(),
+        "BackSpace" | "Backspace" => "退格".into(),
+        "space" | "Space" => "空格".into(),
+        "Delete" => "删除".into(),
+        "Left" => "左方向键".into(),
+        "Right" => "右方向键".into(),
+        "Up" => "上方向键".into(),
+        "Down" => "下方向键".into(),
+        other => other.to_string(),
+    }
+}
+
+fn role_zh(role: &str) -> &'static str {
+    match role {
+        "edit" | "entry" | "password text" => "输入框",
+        "document" | "document web" | "document frame" | "web area" | "rootwebarea" => "网页",
+        "button" | "push button" | "split button" => "按钮",
+        "window" => "窗口",
+        "pane" | "client" => "窗格",
+        "hyperlink" | "link" => "链接",
+        "check box" | "check button" => "复选框",
+        "radio button" => "单选按钮",
+        "combo box" | "drop down" => "下拉框",
+        "list" => "列表",
+        "list item" => "列表项",
+        "menu" | "menu popup" => "菜单",
+        "menu bar" => "菜单栏",
+        "menu item" => "菜单项",
+        "tab" | "page tab" => "标签页",
+        "tab item" => "标签",
+        "image" | "graphic" => "图片",
+        "tree" => "树",
+        "tree item" => "树节点",
+        "table" | "data grid" => "表格",
+        "cell" | "data item" => "单元格",
+        "slider" => "滑块",
+        "scroll bar" => "滚动条",
+        "spinner" | "spin button" => "微调框",
+        "tool bar" => "工具栏",
+        "status bar" => "状态栏",
+        "title bar" => "标题栏",
+        "dialog" => "对话框",
+        "group" | "grouping" => "分组",
+        "separator" => "分隔线",
+        "tool tip" => "提示",
+        "header" => "表头",
+        "header item" => "表头项",
+        "text" | "static" | "static text" | "label" | "paragraph" | "heading" | "caption" => "文本",
+        "custom" | "element" | "unknown" => "组件",
+        _ => "组件",
+    }
+}
+
+fn describe_action(step: &Step, chinese: bool) -> String {
+    if chinese {
+        return describe_action_zh(step);
+    }
     match &step.action {
         Action::Click { button, count } => {
             let verb = if *count >= 2 { "Double-click" } else { "Click" };
@@ -281,6 +452,7 @@ mod tests {
             html_tag: None,
             html_class: None,
             dom: None,
+        window_bounds: None,
         };
         let mut session = RecordingSession::new("test");
         session.steps.push(Step {
@@ -353,7 +525,7 @@ mod tests {
     #[test]
     fn export_writes_both_files() {
         let dir = tempfile::tempdir().unwrap();
-        let paths = export_session(&sample_session(), dir.path()).unwrap();
+        let paths = export_session(&sample_session(), dir.path(), false).unwrap();
         assert!(paths.json.exists());
         assert!(paths.readable.exists());
         let readable = std::fs::read_to_string(paths.readable).unwrap();

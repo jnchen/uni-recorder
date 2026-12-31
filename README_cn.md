@@ -179,10 +179,13 @@ swiftc -O macos/SpeechNote.swift -o speech-note
 ```toml
 record_shortcut = "alt+r"
 annotate_shortcut = "alt+e"
+note_shortcut = "f8"
 speech_pause_secs = 1.4
 ```
 
 Escape 会取消已打开的标注，并且不会存成标记。
+
+按住 `note_shortcut`（默认 `f8`，也可设成 `ctrl+alt+n` 这类组合键）再点击或输入，会给这次操作加备注。快捷键也可在应用内设置页修改，立即生效。
 
 如果配置里仍是以前的默认值 `ctrl+shift+f9` 和 `ctrl+shift+f10`，Uni-Recorder 会把这两项改写成 `alt+r` 和 `alt+e`。你自己改过的快捷键会保留。
 

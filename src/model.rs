@@ -100,6 +100,11 @@ pub struct Target {
     /// DOM selector and frame chain from the Chromium extension, when it answered.
     #[serde(default)]
     pub dom: Option<DomIdentity>,
+    /// Screen bounds of the top-level window under the pointer, when the
+    /// platform can tell. Used only to keep the hover highlight inside the
+    /// visible window; not recorded.
+    #[serde(skip)]
+    pub window_bounds: Option<Bounds>,
 }
 
 /// Whether a DOM lookup produced a selector that can be replayed.
@@ -151,6 +156,9 @@ pub struct DomIdentity {
     pub html_tag: Option<String>,
     pub html_class: Option<String>,
     pub limitation: Option<String>,
+    /// Element rectangle in physical screen pixels, from the extension hit test.
+    #[serde(default)]
+    pub bounds: Option<Bounds>,
 }
 
 impl DomIdentity {
@@ -168,6 +176,7 @@ impl DomIdentity {
             html_tag: None,
             html_class: None,
             limitation: Some(reason.into()),
+            bounds: None,
         }
     }
 }
@@ -206,6 +215,7 @@ impl Target {
             html_tag: None,
             html_class: None,
             dom: None,
+            window_bounds: None,
         }
     }
 
@@ -243,6 +253,7 @@ impl Target {
             html_tag: None,
             html_class: None,
             dom: None,
+            window_bounds: None,
         }
     }
 
@@ -269,6 +280,51 @@ impl Target {
                 .unwrap_or_default(),
             self.html_id.as_deref().unwrap_or("")
         )
+    }
+
+    /// Whether two typing targets are the same field.
+    ///
+    /// The exact identity key changes while typing when the plugin later fills a
+    /// selector on only some steps, or when the accessible name follows the value.
+    pub fn same_typing_field(&self, other: &Self) -> bool {
+        if self.identity_key() == other.identity_key() {
+            return true;
+        }
+        if let (Some(a), Some(b)) = (self.process_id, other.process_id) {
+            if a != b {
+                return false;
+            }
+        }
+        if let (Some(a), Some(b)) = (nonempty(self.window_title.as_deref()), nonempty(other.window_title.as_deref())) {
+            if a != b {
+                return false;
+            }
+        }
+        let auto_a = nonempty(self.automation_id.as_deref());
+        let auto_b = nonempty(other.automation_id.as_deref());
+        if let (Some(a), Some(b)) = (auto_a, auto_b) {
+            return a == b;
+        }
+        let sel_a = self.dom.as_ref().and_then(|dom| nonempty(dom.selector.as_deref()));
+        let sel_b = other.dom.as_ref().and_then(|dom| nonempty(dom.selector.as_deref()));
+        if let (Some(a), Some(b)) = (sel_a, sel_b) {
+            return a == b;
+        }
+        if let (Some(a), Some(b)) = (self.bounds, other.bounds) {
+            if !bounds_overlap(a, b) {
+                return false;
+            }
+            return same_text_role(self.role.as_deref(), other.role.as_deref());
+        }
+        let name_a = nonempty(self.name.as_deref());
+        let name_b = nonempty(other.name.as_deref());
+        if let (Some(a), Some(b)) = (name_a, name_b) {
+            if a != b {
+                return false;
+            }
+        }
+        same_text_role(self.role.as_deref(), other.role.as_deref())
+            && (sel_a.is_some() || sel_b.is_some() || auto_a.is_some() || auto_b.is_some() || name_a == name_b)
     }
 
     pub fn short_label(&self) -> String {
@@ -470,4 +526,37 @@ mod tests {
         });
         assert_eq!(a.identity_key(), b.identity_key());
     }
+}
+
+fn nonempty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|item| !item.is_empty())
+}
+
+fn same_text_role(left: Option<&str>, right: Option<&str>) -> bool {
+    match (left, right) {
+        (Some(a), Some(b)) if a == b => true,
+        (Some(a), Some(b)) => text_role(a) && text_role(b),
+        _ => true,
+    }
+}
+
+fn text_role(role: &str) -> bool {
+    matches!(
+        role,
+        "edit" | "entry" | "text" | "document" | "document web" | "document frame" | "combo box" | "password text"
+    )
+}
+
+fn bounds_overlap(a: Bounds, b: Bounds) -> bool {
+    let left = a.x.max(b.x);
+    let top = a.y.max(b.y);
+    let right = (a.x + a.width).min(b.x + b.width);
+    let bottom = (a.y + a.height).min(b.y + b.height);
+    if right <= left || bottom <= top {
+        return false;
+    }
+    let overlap = (right - left) as i64 * (bottom - top) as i64;
+    let area_a = (a.width.max(1) as i64) * (a.height.max(1) as i64);
+    let area_b = (b.width.max(1) as i64) * (b.height.max(1) as i64);
+    overlap * 2 >= area_a.min(area_b)
 }

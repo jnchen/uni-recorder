@@ -7,8 +7,10 @@
 use super::AccessibilityBackend;
 use crate::model::{Bounds, HitTestMethod, Point, Reliability, Target};
 use crate::redact::redact_value;
+use std::collections::HashMap;
 use windows::core::{Interface, BSTR, GUID};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
@@ -18,14 +20,16 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     AccessibleObjectFromPoint, AccessibleObjectFromWindow, CUIAutomation8, IAccessible,
-    IUIAutomation, IUIAutomation2, IUIAutomationElement,
+    IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationElement,
     IUIAutomationLegacyIAccessiblePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
-    UIA_LegacyIAccessiblePatternId, UIA_ValuePatternId,
+    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_LegacyIAccessiblePatternId,
+    UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_ProcessIdPropertyId,
+    UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetTopWindow, GetWindow,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, WindowFromPoint,
-    GUITHREADINFO, GW_HWNDNEXT, OBJID_CLIENT,
+    GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetTopWindow,
+    GetWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    WindowFromPoint, GA_ROOT, GUITHREADINFO, GW_HWNDNEXT, OBJID_CLIENT,
 };
 
 const CHILDID_SELF: i32 = 0;
@@ -34,6 +38,8 @@ const UIA_TIMEOUT_MS: u32 = 2000;
 pub struct WindowsAccessibility {
     status: String,
     automation: Option<IUIAutomation>,
+    hover_cache: Option<IUIAutomationCacheRequest>,
+    process_cache: HashMap<u32, String>,
 }
 
 // COM interfaces are created on the thread that performs the hit test.
@@ -45,13 +51,20 @@ impl WindowsAccessibility {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
         match create_automation() {
-            Ok(automation) => Self {
-                status: "UI Automation ready (MSAA supplement enabled)".into(),
-                automation: Some(automation),
-            },
+            Ok(automation) => {
+                let hover_cache = unsafe { create_hover_cache_request(&automation).ok() };
+                Self {
+                    status: "UI Automation ready (MSAA supplement enabled)".into(),
+                    automation: Some(automation),
+                    hover_cache,
+                    process_cache: HashMap::new(),
+                }
+            }
             Err(err) => Self {
                 status: format!("UI Automation unavailable: {err}; MSAA will be used"),
                 automation: None,
+                hover_cache: None,
+                process_cache: HashMap::new(),
             },
         }
     }
@@ -90,6 +103,9 @@ impl AccessibilityBackend for WindowsAccessibility {
         }
         unsafe {
             enrich_html_from_point(point, &mut target);
+            if target.window_bounds.is_none() {
+                target.window_bounds = window_bounds_at_point(point);
+            }
         }
         crate::debuglog::write(format!(
             "hit ({},{}) {}ms app={:?} process={:?} role={:?} name={:?} window={:?} bounds={:?} chromium={} pid={:?}",
@@ -102,6 +118,41 @@ impl AccessibilityBackend for WindowsAccessibility {
             target.name,
             target.window_title,
             target.bounds,
+            crate::browser::is_chromium_browser(&target),
+            target.process_id,
+        ));
+        target
+    }
+
+    fn hover_element_at(&mut self, point: Point) -> Target {
+        let started = std::time::Instant::now();
+        if self.automation.is_none() {
+            self.automation = create_automation().ok();
+        }
+        if self.hover_cache.is_none() {
+            if let Some(automation) = self.automation.as_ref() {
+                self.hover_cache = unsafe { create_hover_cache_request(automation).ok() };
+            }
+        }
+        let target = match (self.automation.as_ref(), self.hover_cache.as_ref()) {
+            (Some(automation), Some(cache)) => unsafe {
+                uia_hover_at_point(automation, cache, point, &mut self.process_cache)
+                    .unwrap_or_else(|_| window_fallback(point))
+            },
+            _ => window_fallback(point),
+        };
+        crate::debuglog::write(format!(
+            "hover-hit ({},{}) {}ms app={:?} process={:?} role={:?} name={:?} window={:?} bounds={:?} win_bounds={:?} chromium={} pid={:?}",
+            point.x,
+            point.y,
+            started.elapsed().as_millis(),
+            target.application,
+            target.process_name,
+            target.role,
+            target.name,
+            target.window_title,
+            target.bounds,
+            target.window_bounds,
             crate::browser::is_chromium_browser(&target),
             target.process_id,
         ));
@@ -155,6 +206,181 @@ fn create_automation() -> windows::core::Result<IUIAutomation> {
     }
 }
 
+unsafe fn create_hover_cache_request(
+    automation: &IUIAutomation,
+) -> windows::core::Result<IUIAutomationCacheRequest> {
+    let req = automation.CreateCacheRequest()?;
+    req.AddProperty(UIA_BoundingRectanglePropertyId)?;
+    req.AddProperty(UIA_ControlTypePropertyId)?;
+    req.AddProperty(UIA_NamePropertyId)?;
+    req.AddProperty(UIA_ProcessIdPropertyId)?;
+    req.AddProperty(UIA_NativeWindowHandlePropertyId)?;
+    Ok(req)
+}
+
+/// Fast hover hit-test: fetches BoundingRectangle, ControlType, Name,
+/// ProcessId, and NativeWindowHandle in a single cross-process COM call via
+/// `ElementFromPointBuildCache`. Skips tree_path, ValuePattern,
+/// LegacyIAccessible, and MSAA so live hover stays responsive.
+unsafe fn uia_hover_at_point(
+    automation: &IUIAutomation,
+    cache: &IUIAutomationCacheRequest,
+    point: Point,
+    process_cache: &mut HashMap<u32, String>,
+) -> windows::core::Result<Target> {
+    let element = automation.ElementFromPointBuildCache(
+        POINT {
+            x: point.x,
+            y: point.y,
+        },
+        cache,
+    )?;
+    let pid = element.CachedProcessId().ok().map(|p| p as u32);
+    if pid == Some(std::process::id()) {
+        if let Some(hwnd) = window_below_overlay(point) {
+            return Ok(window_target_from_hwnd(hwnd, process_cache));
+        }
+    }
+    let bounds = element.CachedBoundingRectangle().ok().map(rect_to_bounds);
+    let role = control_type_name(element.CachedControlType().unwrap_or_default().0);
+    let name = bstr_to_string(element.CachedName().ok());
+    let cached_hwnd = element
+        .CachedNativeWindowHandle()
+        .ok()
+        .filter(|h| !h.0.is_null());
+    let hwnd = cached_hwnd.or_else(|| hwnd_at_point_skip_self(point));
+    let root_hwnd = hwnd.map(|h| root_window(h));
+    let window_bounds = root_hwnd.and_then(|h| window_bounds_for_hwnd(h));
+    let window_title = root_hwnd.and_then(|h| window_title_of(h));
+    let process_name = pid.and_then(|p| cached_process_name(process_cache, p));
+    Ok(Target {
+        application: process_name.clone(),
+        process_id: pid,
+        process_name,
+        window_title,
+        role: Some(role),
+        name,
+        description: None,
+        role_description: None,
+        automation_id: None,
+        tree_path: Vec::new(),
+        bounds,
+        value: None,
+        selected_text: None,
+        url: None,
+        page_title: None,
+        page_url: None,
+        states: Vec::new(),
+        hit_test: HitTestMethod::UiAutomation,
+        reliability: Reliability::High,
+        limitation: None,
+        secure: false,
+        html_id: None,
+        html_tag: None,
+        html_class: None,
+        dom: None,
+        window_bounds,
+    })
+}
+
+fn cached_process_name(cache: &mut HashMap<u32, String>, pid: u32) -> Option<String> {
+    if let Some(name) = cache.get(&pid) {
+        return Some(name.clone());
+    }
+    let name = process_image_name(pid)?;
+    if cache.len() > 256 {
+        cache.clear();
+    }
+    cache.insert(pid, name.clone());
+    Some(name)
+}
+
+unsafe fn root_window(hwnd: HWND) -> HWND {
+    let root = GetAncestor(hwnd, GA_ROOT);
+    if root.0.is_null() {
+        hwnd
+    } else {
+        root
+    }
+}
+
+unsafe fn window_title_of(hwnd: HWND) -> Option<String> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 512];
+    let len = GetWindowTextW(hwnd, &mut buf);
+    if len > 0 {
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    } else {
+        None
+    }
+}
+
+unsafe fn hwnd_at_point_skip_self(point: Point) -> Option<HWND> {
+    let hwnd = WindowFromPoint(POINT {
+        x: point.x,
+        y: point.y,
+    });
+    if !hwnd.0.is_null() {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 && pid != std::process::id() {
+            return Some(hwnd);
+        }
+    }
+    window_below_overlay(point)
+}
+
+unsafe fn window_bounds_for_hwnd(hwnd: HWND) -> Option<Bounds> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let root = root_window(hwnd);
+    let mut rect = RECT::default();
+    let got_dwm = DwmGetWindowAttribute(
+        root,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        (&mut rect as *mut RECT).cast(),
+        std::mem::size_of::<RECT>() as u32,
+    )
+    .is_ok();
+    if !got_dwm && GetWindowRect(root, &mut rect).is_err() {
+        return None;
+    }
+    let bounds = rect_to_bounds(rect);
+    if bounds.width > 0 && bounds.height > 0 {
+        Some(bounds)
+    } else {
+        None
+    }
+}
+
+unsafe fn window_bounds_at_point(point: Point) -> Option<Bounds> {
+    let hwnd = hwnd_at_point_skip_self(point)?;
+    window_bounds_for_hwnd(hwnd)
+}
+
+unsafe fn window_target_from_hwnd(hwnd: HWND, process_cache: &mut HashMap<u32, String>) -> Target {
+    let root = root_window(hwnd);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(root, Some(&mut pid));
+    let pid_opt = if pid == 0 { None } else { Some(pid) };
+    let process_name = pid_opt.and_then(|p| cached_process_name(process_cache, p));
+    let title = window_title_of(root);
+    let win_bounds = window_bounds_for_hwnd(root);
+    let mut target = Target::window_fallback(
+        process_name.clone(),
+        pid_opt,
+        process_name,
+        title,
+        win_bounds,
+        "Fast hover hit over window below overlay",
+    );
+    target.window_bounds = win_bounds;
+    target
+}
+
 unsafe fn uia_at_point(automation: &IUIAutomation, point: Point) -> windows::core::Result<Target> {
     let element = automation.ElementFromPoint(POINT {
         x: point.x,
@@ -171,10 +397,14 @@ unsafe fn uia_at_point(automation: &IUIAutomation, point: Point) -> windows::cor
                 }
             }
         }
-    } else if let Some(deeper) = deepest_child_at(automation, &element, point) {
-        let candidate = snapshot_uia(automation, &deeper, HitTestMethod::UiAutomation)?;
-        if more_specific(&candidate, &target) {
-            target = candidate;
+    } else if !chromium_process(target.process_name.as_deref()) {
+        // Chromium's control tree is huge; walking it for hover is slow and still
+        // lands on the document. The extension supplies the real DOM bounds.
+        if let Some(deeper) = deepest_child_at(automation, &element, point) {
+            let candidate = snapshot_uia(automation, &deeper, HitTestMethod::UiAutomation)?;
+            if more_specific(&candidate, &target) {
+                target = candidate;
+            }
         }
     }
     Ok(target)
@@ -296,6 +526,7 @@ unsafe fn snapshot_uia(
                 || chromium_process(target_process_hint(pid))
         }),
         dom: None,
+        window_bounds: None,
     };
     if let Some(aria) = aria_role {
         if target.html_tag.is_none() {
@@ -672,6 +903,7 @@ unsafe fn snapshot_msaa(
         html_tag: None,
         html_class: None,
         dom: None,
+        window_bounds: None,
     };
     apply_ia2(accessible, child, &mut target);
     target.value = redact_value(&target, value);
@@ -850,14 +1082,17 @@ fn window_fallback(point: Point) -> Target {
             y: point.y,
         });
         let (pid, title, process_name) = window_info(hwnd);
-        Target::window_fallback(
+        let win_bounds = window_bounds_for_hwnd(hwnd);
+        let mut target = Target::window_fallback(
             process_name.clone(),
             pid,
             process_name,
             title,
             None,
             "Neither UI Automation nor MSAA returned an element; recorded the window and coordinates",
-        )
+        );
+        target.window_bounds = win_bounds;
+        target
     }
 }
 

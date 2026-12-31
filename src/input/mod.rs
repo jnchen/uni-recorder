@@ -15,6 +15,36 @@ pub fn annotation_capture() -> bool {
     ANNOTATION_CAPTURE.load(Ordering::SeqCst)
 }
 
+static RECORDING_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NOTE_CHORD_HELD: AtomicBool = AtomicBool::new(false);
+
+pub fn set_recording_active(active: bool) {
+    RECORDING_ACTIVE.store(active, Ordering::SeqCst);
+}
+
+pub fn recording_active() -> bool {
+    RECORDING_ACTIVE.load(Ordering::SeqCst)
+}
+
+pub fn set_note_chord_held(held: bool) {
+    NOTE_CHORD_HELD.store(held, Ordering::SeqCst);
+}
+
+pub fn note_chord_held() -> bool {
+    NOTE_CHORD_HELD.load(Ordering::SeqCst)
+}
+
+/// Replay a click that was held back until its note was written.
+pub fn release_deferred_click() {
+    #[cfg(windows)]
+    windows::release_deferred_click();
+}
+
+pub fn discard_deferred_click() {
+    #[cfg(windows)]
+    windows::discard_deferred_click();
+}
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]

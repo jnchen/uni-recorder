@@ -30,6 +30,8 @@ fn main() -> anyhow::Result<()> {
             let x: i32 = args.next().unwrap_or_else(|| "0".into()).parse()?;
             let y: i32 = args.next().unwrap_or_else(|| "0".into()).parse()?;
             let point = Point { x, y };
+            uni_recorder::browser::use_running_recorder_bridge();
+            uni_recorder::browser::set_recorded_timeout_ms(Config::load().dom_timeout_ms);
             let mut target = a11y::hit_test(point);
             if uni_recorder::browser::is_chromium_browser(&target) {
                 uni_recorder::browser::wait_for_extension(std::time::Duration::from_secs(8));
@@ -44,6 +46,7 @@ fn main() -> anyhow::Result<()> {
         }
         Some("resolve-dom") => {
             let path = args.next().context("resolve-dom needs a JSON file")?;
+            uni_recorder::browser::use_running_recorder_bridge();
             let text = std::fs::read_to_string(&path)?;
             let dom: uni_recorder::model::DomIdentity = serde_json::from_str(&text)?;
             uni_recorder::browser::wait_for_extension(std::time::Duration::from_secs(8));

@@ -96,15 +96,21 @@ impl LinuxAccessibility {
 
     fn element_at_inner(&mut self, point: Point) -> Target {
         let window = self.window_at(point);
+        let mut target = self.element_at_window(point, window.as_ref());
+        target.window_bounds = window.and_then(|w| w.bounds);
+        target
+    }
+
+    fn element_at_window(&mut self, point: Point, window: Option<&WindowInfo>) -> Target {
         let Some(conn) = self.ensure().cloned() else {
-            return fallback_from_window(window, point, self.status.clone());
+            return fallback_from_window(window.cloned(), point, self.status.clone());
         };
-        match hit_test(&conn, point, window.as_ref()) {
+        match hit_test(&conn, point, window) {
             Ok(target) => target,
             Err(err) => {
                 log::debug!("AT-SPI hit test failed: {err}");
                 fallback_from_window(
-                    window,
+                    window.cloned(),
                     point,
                     format!("AT-SPI hit test failed: {err}"),
                 )
@@ -580,6 +586,14 @@ fn deepest_via_extents(conn: &Connection, start: &ObjRef, point: Point) -> Optio
     Some(best)
 }
 
+fn near_fullscreen_bounds(bounds: Bounds) -> bool {
+    // Used to discard hosted fullscreen shells (e.g. "External browser") when a
+    // real desktop control also claims the point.
+    bounds.width >= 16
+        && bounds.height >= 16
+        && bounds.area() >= 1920 * 1080 * 8 / 10
+}
+
 fn hit_test(conn: &Connection, point: Point, window: Option<&WindowInfo>) -> anyhow::Result<Target> {
     let apps = list_apps(conn)?;
     if apps.is_empty() {
@@ -590,7 +604,19 @@ fn hit_test(conn: &Connection, point: Point, window: Option<&WindowInfo>) -> any
     let self_pid = std::process::id();
     let mut ordered: Vec<ObjRef> = apps
         .into_iter()
-        .filter(|app| pid_by_bus.get(&app.bus).copied() != Some(self_pid))
+        .filter(|app| {
+            let Some(&pid) = pid_by_bus.get(&app.bus) else {
+                return true;
+            };
+            if pid == self_pid {
+                return false;
+            }
+            // Another recorder process (GUI vs hit-test CLI) must not steal hits
+            // with its overlay chip.
+            !process_name(pid)
+                .map(|name| name.eq_ignore_ascii_case("uni-recorder"))
+                .unwrap_or(false)
+        })
         .collect();
     if ordered.is_empty() {
         anyhow::bail!("AT-SPI registry has no applications besides the recorder");
@@ -648,6 +674,50 @@ fn hit_test(conn: &Connection, point: Point, window: Option<&WindowInfo>) -> any
                     found = Some(hit);
                     break;
                 }
+            }
+        }
+    }
+
+    if let Some(ref obj) = found.clone() {
+        if extents(conn, obj).is_some_and(near_fullscreen_bounds) {
+            let mut replacement: Option<ObjRef> = None;
+            for app in &ordered {
+                wake(conn, app);
+                let frames = children(conn, &app.bus, &app.path).unwrap_or_default();
+                let mut roots = frames;
+                roots.insert(0, app.clone());
+                for root in roots {
+                    wake(conn, &root);
+                    if let Some(bounds) = extents(conn, &root) {
+                        if bounds.width > 0
+                            && bounds.height > 0
+                            && !bounds.contains(point)
+                        {
+                            continue;
+                        }
+                        if near_fullscreen_bounds(bounds) {
+                            continue;
+                        }
+                    }
+                    if let Some(hit) = deepest_via_get_accessible_at_point(conn, &root, point) {
+                        if hit_contains_point(conn, &hit, point) {
+                            let deepened = deepen_hit(conn, hit, point);
+                            if hit_contains_point(conn, &deepened, point)
+                                && extents(conn, &deepened)
+                                    .is_some_and(|b| !near_fullscreen_bounds(b))
+                            {
+                                replacement = Some(deepened);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if replacement.is_some() {
+                    break;
+                }
+            }
+            if let Some(hit) = replacement {
+                found = Some(hit);
             }
         }
     }
@@ -725,10 +795,51 @@ fn snapshot(
     let (page_title, page_url) = document_info(conn, obj);
     let (tree_path, window_title, application, process_id) = ancestry(conn, obj, window);
     let process_name = process_id.and_then(process_name);
+    // X11 stacking can name a buried Chromium window while AT-SPI hit a desktop
+    // app on top. Never let that mismatched window pid mark the target as a
+    // browser (which would run the extension hit-test against the wrong page).
+    let window_pid = window.map(|w| w.pid).filter(|p| *p != 0);
+    let window_process_matches = match (process_id, window_pid) {
+        (Some(a11y_pid), Some(x11_pid)) => a11y_pid == x11_pid,
+        // No a11y pid: only trust the X11 window when we also lack an a11y
+        // application name, or that name agrees with the window process.
+        (None, Some(_)) => {
+            let app = application.as_deref().unwrap_or("").to_ascii_lowercase();
+            let win = window
+                .and_then(|w| w.process_name.as_deref())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            app.is_empty()
+                || win.is_empty()
+                || app.contains(&win)
+                || win.contains(&app)
+        }
+        _ => false,
+    };
     let mut target = Target {
-        application: application.or_else(|| window.and_then(|w| w.process_name.clone())),
-        process_id: process_id.or_else(|| window.map(|w| w.pid).filter(|p| *p != 0)),
-        process_name: process_name.or_else(|| window.and_then(|w| w.process_name.clone())),
+        application: application
+            .or_else(|| process_name.clone())
+            .or_else(|| {
+                if window_process_matches {
+                    window.and_then(|w| w.process_name.clone())
+                } else {
+                    None
+                }
+            }),
+        process_id: process_id.or_else(|| {
+            if window_process_matches {
+                window_pid
+            } else {
+                None
+            }
+        }),
+        process_name: process_name.or_else(|| {
+            if window_process_matches {
+                window.and_then(|w| w.process_name.clone())
+            } else {
+                None
+            }
+        }),
         window_title: window_title.or_else(|| window.and_then(|w| w.title.clone())),
         role,
         name,
@@ -751,6 +862,7 @@ fn snapshot(
         html_tag: attribute(conn, obj, "tag"),
         html_class: attribute(conn, obj, "class"),
         dom: None,
+        window_bounds: None,
     };
     target.value = redact_value(&target, value);
     target
@@ -764,7 +876,12 @@ fn ancestry(
     let mut path = Vec::new();
     let mut window_title = None;
     let mut application = None;
-    let mut process_id = window.map(|w| w.pid).filter(|p| *p != 0);
+    // Process identity must come from the accessible application that owns the
+    // hit element. The hit object's bus name is that application — use it even
+    // when the parent walk never surfaces role=application (some toolkits omit
+    // it). Seeding from the X11 window is wrong when stacking picks a maximized
+    // Chromium window under/over another app.
+    let mut process_id = pid_for_bus(conn, &obj.bus);
     let mut current = Some(obj.clone());
     let mut guard = 0;
     while let Some(node) = current {
@@ -1084,32 +1201,63 @@ impl LinuxAccessibility {
     fn window_at(&self, point: Point) -> Option<WindowInfo> {
         let conn = self.display.as_ref()?;
         let root = conn.setup().roots.get(self.screen_num)?.root;
-        // GTK and Qt publish tiny helper windows at 10,10. Walking the pointer
-        // child chain lands on those instead of the real client, so prefer the
-        // EWMH stacking list and skip unrealistically small windows.
+        // Live hover passes the current pointer. Trust X query_pointer then —
+        // EWMH stacking can put a hosted fullscreen "External browser" above
+        // the real interactive client.
+        let pointer_matches =
+            match x11rb::protocol::xproto::ConnectionExt::query_pointer(conn, root) {
+                Ok(cookie) => match cookie.reply() {
+                    Ok(reply) => {
+                        (i32::from(reply.root_x) - point.x).abs() <= 1
+                            && (i32::from(reply.root_y) - point.y).abs() <= 1
+                    }
+                    Err(_) => false,
+                },
+                Err(_) => false,
+            };
+        if pointer_matches {
+            if let Some(info) = window_from_pointer_query(conn, root, point) {
+                return Some(info);
+            }
+        }
+        // GTK and Qt publish tiny helper windows at 10,10. For arbitrary
+        // coordinates (CLI hit-test), prefer the EWMH stacking list and skip
+        // unrealistically small windows.
         if let Some(info) = window_from_stacking(conn, root, point) {
             return Some(info);
         }
-        let mut window = root;
-        loop {
-            let reply = x11rb::protocol::xproto::ConnectionExt::query_pointer(conn, window)
-                .ok()?
-                .reply()
-                .ok()?;
-            if reply.child == x11rb::NONE {
-                break;
-            }
-            window = reply.child;
-        }
-        let client = find_client_window(conn, window).unwrap_or(window);
-        window_info(conn, client).filter(|info| {
-            info.pid != std::process::id()
-                && info
-                    .bounds
-                    .map(|b| b.width >= 16 && b.height >= 16 && b.contains(point))
-                    .unwrap_or(false)
-        })
+        window_from_pointer_query(conn, root, point)
     }
+}
+
+fn window_from_pointer_query(
+    conn: &x11rb::rust_connection::RustConnection,
+    root: u32,
+    point: Point,
+) -> Option<WindowInfo> {
+    let mut window = root;
+    loop {
+        let reply = x11rb::protocol::xproto::ConnectionExt::query_pointer(conn, window)
+            .ok()?
+            .reply()
+            .ok()?;
+        if reply.child == x11rb::NONE {
+            break;
+        }
+        window = reply.child;
+    }
+    let client = find_client_window(conn, window).unwrap_or(window);
+    window_info(conn, client).filter(|info| {
+        info.pid != std::process::id()
+            && !info
+                .process_name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case("uni-recorder"))
+            && info
+                .bounds
+                .map(|b| b.width >= 16 && b.height >= 16 && b.contains(point))
+                .unwrap_or(false)
+    })
 }
 
 fn window_from_stacking(
@@ -1133,6 +1281,12 @@ fn window_from_stacking(
     windows.reverse(); // topmost first
     let self_pid = std::process::id();
     for window in windows {
+        // _NET_CLIENT_LIST_STACKING keeps withdrawn windows. A fullscreen
+        // window that is unmapped, or minimized (_NET_WM_STATE_HIDDEN), is
+        // still listed and can sit last, so it would otherwise win every hit.
+        if !window_is_visible_for_hit(conn, window) {
+            continue;
+        }
         let Some(info) = window_info(conn, window) else {
             continue;
         };
@@ -1154,6 +1308,45 @@ fn window_from_stacking(
         }
     }
     None
+}
+
+/// True when the window is mapped and viewable and not marked hidden.
+fn window_is_visible_for_hit(conn: &x11rb::rust_connection::RustConnection, window: u32) -> bool {
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, MapState};
+    match conn.get_window_attributes(window).map(|c| c.reply()) {
+        Ok(Ok(attrs)) => {
+            if attrs.map_state != MapState::VIEWABLE {
+                return false;
+            }
+        }
+        // The window disappeared between listing and querying.
+        _ => return false,
+    }
+    let Ok(Ok(hidden)) = conn
+        .intern_atom(true, b"_NET_WM_STATE_HIDDEN")
+        .map(|c| c.reply())
+    else {
+        return true;
+    };
+    if hidden.atom == x11rb::NONE {
+        return true;
+    }
+    let Ok(Ok(state_atom)) = conn.intern_atom(true, b"_NET_WM_STATE").map(|c| c.reply()) else {
+        return true;
+    };
+    if state_atom.atom == x11rb::NONE {
+        return true;
+    }
+    if let Ok(cookie) = conn.get_property(false, window, state_atom.atom, AtomEnum::ATOM, 0, 64) {
+        if let Ok(reply) = cookie.reply() {
+            if let Some(states) = reply.value32() {
+                if states.into_iter().any(|atom| atom == hidden.atom) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn window_info(conn: &x11rb::rust_connection::RustConnection, window: u32) -> Option<WindowInfo> {
@@ -1252,12 +1445,63 @@ fn window_bounds(conn: &x11rb::rust_connection::RustConnection, window: u32) -> 
         .ok()?
         .reply()
         .ok()?;
-    Some(Bounds {
+    let raw = Bounds {
         x: i32::from(trans.dst_x),
         y: i32::from(trans.dst_y),
         width: i32::from(geom.width),
         height: i32::from(geom.height),
+    };
+    Some(match gtk_frame_extents(conn, window) {
+        Some(extents) => subtract_frame_extents(raw, extents),
+        None => raw,
     })
+}
+
+fn gtk_frame_extents(
+    conn: &x11rb::rust_connection::RustConnection,
+    window: u32,
+) -> Option<[u32; 4]> {
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+    let atom = conn
+        .intern_atom(true, b"_GTK_FRAME_EXTENTS")
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+    if atom == 0 {
+        return None;
+    }
+    let reply = conn
+        .get_property(false, window, atom, AtomEnum::CARDINAL, 0, 4)
+        .ok()?
+        .reply()
+        .ok()?;
+    let values: Vec<u32> = reply.value32()?.take(4).collect();
+    if values.len() == 4 {
+        Some([values[0], values[1], values[2], values[3]])
+    } else {
+        None
+    }
+}
+
+/// Subtract `_GTK_FRAME_EXTENTS` (left, right, top, bottom invisible CSD shadow)
+/// from a raw X11 window rectangle, clamping width and height safely.
+fn subtract_frame_extents(bounds: Bounds, [left, right, top, bottom]: [u32; 4]) -> Bounds {
+    let left = i32::try_from(left).unwrap_or(0).max(0);
+    let right = i32::try_from(right).unwrap_or(0).max(0);
+    let top = i32::try_from(top).unwrap_or(0).max(0);
+    let bottom = i32::try_from(bottom).unwrap_or(0).max(0);
+    let horiz = left.saturating_add(right);
+    let vert = top.saturating_add(bottom);
+    if horiz >= bounds.width || vert >= bounds.height {
+        return bounds;
+    }
+    Bounds {
+        x: bounds.x.saturating_add(left),
+        y: bounds.y.saturating_add(top),
+        width: (bounds.width - horiz).max(0),
+        height: (bounds.height - vert).max(0),
+    }
 }
 
 fn process_name(pid: u32) -> Option<String> {
@@ -1298,3 +1542,19 @@ fn fallback_from_window(window: Option<WindowInfo>, point: Point, reason: String
     }
 }
 
+
+#[cfg(test)]
+mod frame_extents_tests {
+    use super::*;
+
+    #[test]
+    fn subtracts_gtk_frame_extents_and_clamps_safely() {
+        let raw = Bounds { x: 100, y: 50, width: 1032, height: 842 };
+        let trimmed = subtract_frame_extents(raw, [16, 16, 10, 32]);
+        assert_eq!(trimmed, Bounds { x: 116, y: 60, width: 1000, height: 800 });
+
+        // Unreasonable extents larger than the window leave raw bounds intact.
+        let tiny = Bounds { x: 0, y: 0, width: 20, height: 20 };
+        assert_eq!(subtract_frame_extents(tiny, [16, 16, 10, 32]), tiny);
+    }
+}

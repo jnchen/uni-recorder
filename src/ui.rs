@@ -1,12 +1,12 @@
 use crate::motion::{self, Spring, Timed, EASE_EMPHASIZED, EASE_STANDARD};
 use egui_skin::style::{current_slots, paint_field, paint_rounded, FieldVisual};
-use egui_skin::{Badge, Button, ButtonVariant, Card, ControlSize, Input, Intent, Kbd, Mode, SortableList, SortableRow, Tag, ThemeId};
+use egui_skin::{Badge, Button, ButtonVariant, Card, ControlSize, Input, Intent, Kbd, Mode, Segmented, SortableList, SortableRow, Switch, Tag, ThemeId};
 use eframe::egui::{
     self, Align, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId,
     Frame, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, ViewportBuilder,
     ViewportCommand,
 };
-use uni_recorder::engine::{Engine, EngineCommand, EngineMode, EngineView};
+use uni_recorder::engine::{Engine, EngineCommand, EngineMode, EngineView, SettingsChange};
 use uni_recorder::model::{Action, Bounds, MouseButton, Point, Reliability, Step, Target};
 use std::sync::Arc;
 
@@ -83,6 +83,20 @@ pub struct RecorderApp {
     annotate_seen: bool,
     input_focus: f32,
     preview_path: Option<String>,
+    /// Settings page is open. It is drawn over idle or review in the same window,
+    /// and 返回 goes back to whichever of those is current, keeping the session.
+    settings_open: bool,
+    settings_dir: String,
+    settings_pause: String,
+    settings_timeout: String,
+    settings_screenshots: bool,
+    settings_exclude_from_capture: bool,
+    last_applied_exclude_from_capture: Option<bool>,
+    settings_language: String,
+    settings_record: String,
+    settings_annotate: String,
+    settings_note: String,
+    settings_input_error: Option<String>,
     shot_textures: std::collections::HashMap<String, egui::TextureHandle>,
 }
 
@@ -108,6 +122,18 @@ impl RecorderApp {
             annotate_seen: false,
             input_focus: 0.0,
             preview_path: None,
+            settings_open: false,
+            settings_dir: String::new(),
+            settings_pause: String::new(),
+            settings_timeout: String::new(),
+            settings_screenshots: true,
+            settings_exclude_from_capture: false,
+            last_applied_exclude_from_capture: None,
+            settings_language: "zh".into(),
+            settings_record: "alt+r".into(),
+            settings_annotate: "alt+e".into(),
+            settings_note: "f8".into(),
+            settings_input_error: None,
             shot_textures: std::collections::HashMap::new(),
         }
     }
@@ -234,11 +260,23 @@ impl eframe::App for RecorderApp {
         let animated = true;
         ctx.request_repaint_after(std::time::Duration::from_millis(if animated { 16 } else { 50 }));
         self.sync_window(ctx, view.mode);
-        if matches!(view.mode, EngineMode::Recording | EngineMode::Annotating) {
-            exclude_own_windows_from_capture();
+        let recording_or_annotating =
+            matches!(view.mode, EngineMode::Recording | EngineMode::Annotating);
+        if self.last_applied_exclude_from_capture != Some(view.exclude_from_capture)
+            || (view.exclude_from_capture && recording_or_annotating)
+        {
+            apply_capture_exclusion(view.exclude_from_capture);
+            self.last_applied_exclude_from_capture = Some(view.exclude_from_capture);
         }
         if !matches!(view.mode, EngineMode::Recording | EngineMode::Annotating) {
             uni_recorder::highlight::hide_border();
+        }
+        if matches!(view.mode, EngineMode::Recording | EngineMode::Annotating) {
+            self.settings_open = false;
+        }
+        if self.settings_open && matches!(view.mode, EngineMode::Idle | EngineMode::Review) {
+            self.settings(ctx, &view);
+            return;
         }
         match view.mode {
             EngineMode::Idle => self.idle(ctx, &view),
@@ -280,6 +318,8 @@ impl RecorderApp {
                         shortcut_row(ui, &view.record_shortcut, "开始或停止录制");
                         ui.add_space(skin().space.sm);
                         shortcut_row(ui, &view.annotate_shortcut, "标注指针下的元素");
+                        ui.add_space(skin().space.sm);
+                        shortcut_row(ui, &view.note_shortcut, "按住并操作，给这次操作加备注");
                         ui.add_space(skin().space.md);
                         ui.label(
                             RichText::new(display_a11y(&view.a11y_status))
@@ -304,6 +344,11 @@ impl RecorderApp {
                             self.engine.command(EngineCommand::ToggleRecord);
                         }
                         ui.add_space(skin().space.sm);
+                        let settings = ui.add(Button::new("设置").min_width(width));
+                        if settings.clicked() {
+                            self.open_settings(view);
+                        }
+                        ui.add_space(skin().space.sm);
                         ui.label(
                             RichText::new(display_status(&view.status))
                                 .size(skin().font.xs)
@@ -313,6 +358,361 @@ impl RecorderApp {
                     });
             });
     }
+
+    fn open_settings(&mut self, view: &EngineView) {
+        self.settings_open = true;
+        self.settings_language = view.export_language.clone();
+        self.settings_dir = view.export_dir.clone().unwrap_or_default();
+        self.settings_pause = format_number(view.speech_pause_secs);
+        self.settings_timeout = view.dom_timeout_ms.to_string();
+        self.settings_screenshots = view.capture_screenshots;
+        self.settings_exclude_from_capture = view.exclude_from_capture;
+        self.settings_record = view.record_shortcut.clone();
+        self.settings_annotate = view.annotate_shortcut.clone();
+        self.settings_note = view.note_shortcut.clone();
+        self.settings_input_error = None;
+    }
+
+    fn settings(&mut self, ctx: &egui::Context, view: &EngineView) {
+        // Values changed elsewhere (for example by editing the file) show up
+        // unless the matching field is being edited.
+        self.settings_language = view.export_language.clone();
+        self.settings_screenshots = view.capture_screenshots;
+        self.settings_exclude_from_capture = view.exclude_from_capture;
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(c_bg()).inner_margin(Margin::same(skin().space.lg as i8)))
+            .show(ctx, |ui| {
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                egui::ScrollArea::vertical()
+                    .id_salt("settings")
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(
+                        egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                    )
+                    .show(ui, |ui| {
+                        Card::show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(semibold("设置", skin().font.xl, c_text()));
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.add(Button::new("返回").min_width(72.0)).clicked() {
+                                        self.commit_settings_fields(view);
+                                        self.settings_open = false;
+                                    }
+                                });
+                            });
+                            ui.add_space(skin().space.md);
+
+                            settings_label(ui, "导出语言", "导出的提示词和步骤说明使用的语言。");
+                            let mut language = self.settings_language.clone();
+                            ui.add(Segmented::new(
+                                &mut language,
+                                [("zh".to_string(), "中文"), ("en".to_string(), "English")],
+                            ));
+                            if language != self.settings_language {
+                                self.settings_language = language.clone();
+                                self.engine.command(EngineCommand::UpdateSettings(
+                                    SettingsChange::ExportLanguage(language),
+                                ));
+                            }
+                            ui.label(
+                                RichText::new(if self.settings_language == "en" {
+                                    "当前：English"
+                                } else {
+                                    "当前：中文"
+                                })
+                                .size(skin().font.xs)
+                                .color(c_muted()),
+                            );
+                            ui.add_space(skin().space.md);
+
+                            settings_label(
+                                ui,
+                                "网页插件等待时间",
+                                "记录点击或标注时，等待浏览器插件返回网页元素选择器的毫秒数。默认 5000。悬停拾取的等待时间不受影响。",
+                            );
+                            let timeout = ui.add(
+                                Input::new(&mut self.settings_timeout)
+                                    .suffix("毫秒")
+                                    .desired_width(160.0),
+                            );
+                            if timeout.lost_focus() {
+                                self.commit_timeout(view);
+                            }
+                            ui.add_space(skin().space.md);
+
+                            settings_label(
+                                ui,
+                                "记录截图",
+                                "关闭后，新记录的步骤不再截取桌面和组件截图，导出里也不列出截图。默认开启。",
+                            );
+                            let mut shots = self.settings_screenshots;
+                            let label = if shots { "开启" } else { "关闭" };
+                            if ui.add(Switch::new(&mut shots, label)).changed() {
+                                self.settings_screenshots = shots;
+                                self.engine.command(EngineCommand::UpdateSettings(
+                                    SettingsChange::CaptureScreenshots(shots),
+                                ));
+                            }
+                            ui.add_space(skin().space.md);
+
+                            settings_label(
+                                ui,
+                                "截图/录屏时隐藏本程序窗口",
+                                "开启后，系统截图、录屏（如 Win+Shift+R）以及自动截图不会拍到本程序的悬浮条、高亮框和复核窗口。切换后立即生效，默认关闭。",
+                            );
+                            let mut exclude = self.settings_exclude_from_capture;
+                            let exclude_label = if exclude { "开启" } else { "关闭" };
+                            if ui.add(Switch::new(&mut exclude, exclude_label)).changed() {
+                                self.settings_exclude_from_capture = exclude;
+                                apply_capture_exclusion(exclude);
+                                self.last_applied_exclude_from_capture = Some(exclude);
+                                self.engine.command(EngineCommand::UpdateSettings(
+                                    SettingsChange::ExcludeFromCapture(exclude),
+                                ));
+                            }
+                            ui.add_space(skin().space.md);
+
+                            settings_label(
+                                ui,
+                                "语音停顿",
+                                "说话停止多少秒后保存语音备注。范围 0.4 到 10 秒。",
+                            );
+                            let pause = ui.add(
+                                Input::new(&mut self.settings_pause)
+                                    .suffix("秒")
+                                    .desired_width(160.0),
+                            );
+                            if pause.lost_focus() {
+                                self.commit_pause(view);
+                            }
+                            ui.add_space(skin().space.md);
+
+                            settings_label(
+                                ui,
+                                "导出文件夹",
+                                "留空使用默认文件夹。复核时点“导出”仍会先让你选择文件夹。",
+                            );
+                            ui.horizontal(|ui| {
+                                let browse_w = 72.0;
+                                let width = (ui.available_width() - browse_w - skin().space.sm).max(120.0);
+                                let dir = ui.add(
+                                    Input::new(&mut self.settings_dir)
+                                        .placeholder(view.export_directory.clone())
+                                        .desired_width(width),
+                                );
+                                if dir.lost_focus() {
+                                    self.commit_dir(view);
+                                }
+                                if ui.add(Button::new("浏览").min_width(browse_w)).clicked() {
+                                    if let Some(folder) = rfd::FileDialog::new()
+                                        .set_title("选择导出文件夹")
+                                        .pick_folder()
+                                    {
+                                        self.settings_dir = folder.display().to_string();
+                                        self.commit_dir(view);
+                                    }
+                                }
+                            });
+                            ui.label(
+                                RichText::new(format!("当前导出到：{}", view.export_directory))
+                                    .size(skin().font.xs)
+                                    .color(c_muted()),
+                            );
+                            ui.add_space(skin().space.md);
+
+                            settings_label(
+                                ui,
+                                "快捷键",
+                                "修改后立即生效，无需重启。格式如 alt+r、ctrl+alt+n、f8。修饰键用 + 连接。",
+                            );
+                            ui.label(
+                                RichText::new("开始或停止录制")
+                                    .size(skin().font.sm)
+                                    .color(c_text()),
+                            );
+                            let record = ui.add(
+                                Input::new(&mut self.settings_record).desired_width(220.0),
+                            );
+                            if record.lost_focus() {
+                                self.commit_shortcut(
+                                    "record",
+                                    view.record_shortcut.clone(),
+                                );
+                            }
+                            ui.add_space(skin().space.sm);
+                            ui.label(
+                                RichText::new("标注指针下的元素")
+                                    .size(skin().font.sm)
+                                    .color(c_text()),
+                            );
+                            let annotate = ui.add(
+                                Input::new(&mut self.settings_annotate).desired_width(220.0),
+                            );
+                            if annotate.lost_focus() {
+                                self.commit_shortcut(
+                                    "annotate",
+                                    view.annotate_shortcut.clone(),
+                                );
+                            }
+                            ui.add_space(skin().space.sm);
+                            ui.label(
+                                RichText::new("按住并操作，给这次操作加备注")
+                                    .size(skin().font.sm)
+                                    .color(c_text()),
+                            );
+                            let note = ui.add(
+                                Input::new(&mut self.settings_note).desired_width(220.0),
+                            );
+                            if note.lost_focus() {
+                                self.commit_shortcut("note", view.note_shortcut.clone());
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "当前：录制 {} · 标注 {} · 备注 {}",
+                                    shortcut_label(&view.record_shortcut),
+                                    shortcut_label(&view.annotate_shortcut),
+                                    shortcut_label(&view.note_shortcut),
+                                ))
+                                .size(skin().font.xs)
+                                .color(c_muted()),
+                            );
+                            ui.add_space(skin().space.md);
+
+                            if let Some(err) = &self.settings_input_error {
+                                ui.label(RichText::new(err).size(skin().font.xs).color(skin().color.danger));
+                            }
+                            if let Some(err) = &view.settings_error {
+                                ui.label(
+                                    RichText::new(format!("保存配置失败：{err}"))
+                                        .size(skin().font.xs)
+                                        .color(skin().color.danger),
+                                );
+                            }
+                            ui.label(
+                                RichText::new("修改会立即保存，下一次记录或导出就使用新设置。")
+                                    .size(skin().font.xs)
+                                    .color(c_muted()),
+                            );
+                            ui.label(
+                                RichText::new(format!("配置文件：{}", view.config_path))
+                                    .size(skin().font.xs)
+                                    .color(c_muted()),
+                            );
+                        });
+                    });
+            });
+    }
+
+    fn commit_settings_fields(&mut self, view: &EngineView) {
+        self.commit_timeout(view);
+        self.commit_pause(view);
+        self.commit_dir(view);
+        self.commit_shortcut("record", view.record_shortcut.clone());
+        self.commit_shortcut("annotate", view.annotate_shortcut.clone());
+        self.commit_shortcut("note", view.note_shortcut.clone());
+    }
+
+    fn commit_shortcut(&mut self, which: &str, current: String) {
+        let edited = match which {
+            "record" => self.settings_record.trim().to_string(),
+            "annotate" => self.settings_annotate.trim().to_string(),
+            _ => self.settings_note.trim().to_string(),
+        };
+        if !uni_recorder::config::Shortcut::is_valid_spec(&edited) {
+            self.settings_input_error =
+                Some("快捷键需要包含主键，例如 f8、alt+e、ctrl+alt+n。".into());
+            match which {
+                "record" => self.settings_record = current,
+                "annotate" => self.settings_annotate = current,
+                _ => self.settings_note = current,
+            }
+            return;
+        }
+        self.settings_input_error = None;
+        let normalized = edited.to_ascii_lowercase();
+        match which {
+            "record" => self.settings_record = normalized.clone(),
+            "annotate" => self.settings_annotate = normalized.clone(),
+            _ => self.settings_note = normalized.clone(),
+        }
+        if normalized != current.to_ascii_lowercase() {
+            let change = match which {
+                "record" => SettingsChange::RecordShortcut(normalized),
+                "annotate" => SettingsChange::AnnotateShortcut(normalized),
+                _ => SettingsChange::NoteShortcut(normalized),
+            };
+            self.engine
+                .command(EngineCommand::UpdateSettings(change));
+        }
+    }
+
+    fn commit_timeout(&mut self, view: &EngineView) {
+        let text = self.settings_timeout.trim().to_string();
+        match text.parse::<u64>() {
+            Ok(ms) if (uni_recorder::config::DOM_TIMEOUT_MIN_MS
+                ..=uni_recorder::config::DOM_TIMEOUT_MAX_MS)
+                .contains(&ms) =>
+            {
+                self.settings_input_error = None;
+                if ms != view.dom_timeout_ms {
+                    self.engine
+                        .command(EngineCommand::UpdateSettings(SettingsChange::DomTimeoutMs(ms)));
+                }
+                self.settings_timeout = ms.to_string();
+            }
+            _ => {
+                self.settings_input_error = Some(format!(
+                    "网页插件等待时间请填写 {} 到 {} 之间的毫秒数。",
+                    uni_recorder::config::DOM_TIMEOUT_MIN_MS,
+                    uni_recorder::config::DOM_TIMEOUT_MAX_MS
+                ));
+                self.settings_timeout = view.dom_timeout_ms.to_string();
+            }
+        }
+    }
+
+    fn commit_pause(&mut self, view: &EngineView) {
+        let text = self.settings_pause.trim().to_string();
+        match text.parse::<f32>() {
+            Ok(secs) if secs.is_finite() && (0.4..=10.0).contains(&secs) => {
+                self.settings_input_error = None;
+                if (secs - view.speech_pause_secs).abs() > f32::EPSILON {
+                    self.engine
+                        .command(EngineCommand::UpdateSettings(SettingsChange::SpeechPause(secs)));
+                }
+                self.settings_pause = format_number(secs);
+            }
+            _ => {
+                self.settings_input_error = Some("语音停顿请填写 0.4 到 10 之间的秒数。".into());
+                self.settings_pause = format_number(view.speech_pause_secs);
+            }
+        }
+    }
+
+    fn commit_dir(&mut self, view: &EngineView) {
+        let text = self.settings_dir.trim().to_string();
+        let current = view.export_dir.clone().unwrap_or_default();
+        if text != current {
+            self.engine.command(EngineCommand::UpdateSettings(SettingsChange::ExportDir(
+                if text.is_empty() { None } else { Some(text.clone()) },
+            )));
+        }
+        self.settings_dir = text;
+    }
+}
+
+fn settings_label(ui: &mut egui::Ui, title: &str, hint: &str) {
+    ui.label(semibold(title, skin().font.sm, c_text()));
+    ui.label(RichText::new(hint).size(skin().font.xs).color(c_muted()));
+    ui.add_space(skin().space.xs);
+}
+
+fn format_number(value: f32) -> String {
+    let text = format!("{value:.2}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+impl RecorderApp {
 
     fn overlay(&mut self, ctx: &egui::Context, view: &EngineView) {
         let time = ctx.input(|input| input.time);
@@ -330,7 +730,10 @@ impl RecorderApp {
             .or(view.annotation_target.as_ref());
         let target_rect = target
             .and_then(|item| item.bounds.map(|bounds| (item, bounds)))
-            .and_then(|(item, bounds)| bounds_to_screen(ctx, bounds).map(|rect| visual_bounds(rect, item)))
+            .and_then(|(item, bounds)| {
+                bounds_to_screen(ctx, bounds)
+                    .map(|rect| visual_bounds(clip_to_visible_window(rect, item, ctx), item))
+            })
             .filter(|rect| rect.width() >= 4.0 && rect.height() >= 4.0);
         let screen = Rect::from_min_size(
             Pos2::ZERO,
@@ -552,6 +955,10 @@ impl RecorderApp {
                             self.review_notes.clear();
                             self.engine.command(EngineCommand::NewSession);
                         }
+                        let settings = ui.add(Button::new("设置").min_width(72.0));
+                        if settings.clicked() {
+                            self.open_settings(view);
+                        }
                     });
                 });
                 ui.add_space(skin().space.sm);
@@ -565,9 +972,20 @@ impl RecorderApp {
                     ui.label(RichText::new("这次录制没有步骤。").size(skin().font.sm).color(c_muted()));
                     return;
                 }
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    self.review_list(ui, &steps);
-                });
+                // Solid always-visible bar: egui's default floating bars are invisible
+                // while dormant, which reads as "no scrollbar". SortableList springs are
+                // snapped on large jumps in egui-skin so wheel scrolling stays snappy.
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                egui::ScrollArea::vertical()
+                    .id_salt("review-steps")
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(
+                        egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                    )
+                    .wheel_scroll_multiplier(Vec2::new(1.0, 3.0))
+                    .show(ui, |ui| {
+                        self.review_list(ui, &steps);
+                    });
             });
         if let Some(path) = self.preview_path.clone() {
             let mut open = true;
@@ -1086,6 +1504,29 @@ fn recording_chip_width(count: usize) -> f32 {
 
 fn recording_cluster_size(count: usize) -> Vec2 {
     Vec2::new(COMPANION + 8.0 + recording_chip_width(count), COMPANION)
+}
+
+/// Keep the hover highlight inside the window that owns the element.
+///
+/// A container such as a web form reports its full layout box, including the
+/// part scrolled below the window. Drawing that box paints the border over
+/// whatever is behind the window. Clip only the edges that leave the window,
+/// and leave container hits on empty space highlighted.
+fn clip_to_visible_window(rect: Rect, target: &Target, ctx: &egui::Context) -> Rect {
+    let Some(window) = target.window_bounds else {
+        return rect;
+    };
+    let Some(window) = bounds_to_screen(ctx, window) else {
+        return rect;
+    };
+    // The border is stroked outside the rect and grows with the pulse.
+    let window = window.shrink(4.0);
+    let clipped = rect.intersect(window);
+    if clipped.width() >= 4.0 && clipped.height() >= 4.0 {
+        clipped
+    } else {
+        rect
+    }
 }
 
 fn visual_bounds(rect: Rect, target: &Target) -> Rect {
@@ -1708,7 +2149,7 @@ fn paint_companion(
 }
 
 fn review_summary(step: &Step) -> String {
-    let label = step.target.short_label();
+    let label = review_label(&step.target);
     match &step.action {
         Action::Click { button, count } => {
             let verb = if *count >= 2 { "双击" } else { "单击" };
@@ -1722,18 +2163,107 @@ fn review_summary(step: &Step) -> String {
             }
         }
         Action::Key { key, modifiers } => {
+            let key = key_zh(key);
             if modifiers.is_empty() {
                 format!("在 {label} 上按下 {key}")
             } else {
-                format!("在 {label} 上按下 {}+{key}", modifiers.join("+"))
+                let mods = modifiers.iter().map(|item| key_zh(item)).collect::<Vec<_>>().join("+");
+                format!("在 {label} 上按下 {mods}+{key}")
             }
         }
-        Action::Shortcut { chord } => format!("在 {label} 中使用快捷键 {chord}"),
+        Action::Shortcut { chord } => format!("在 {label} 中使用快捷键 {}", chord_zh(chord)),
         Action::Scroll { delta_x, delta_y } => {
             format!("在 {label} 上滚动 ({delta_x}, {delta_y})")
         }
         Action::Marker => format!("标记 {label}"),
     }
+}
+
+
+fn review_label(target: &Target) -> String {
+    let role = role_zh(target.role.as_deref().unwrap_or("element"));
+    let name = target
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            target
+                .automation_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        });
+    match name {
+        Some(name) => format!("{role} \"{name}\""),
+        None => role.to_string(),
+    }
+}
+
+fn role_zh(role: &str) -> &'static str {
+    match role {
+        "edit" | "entry" | "text" | "password text" => "输入框",
+        "document" | "document web" | "document frame" | "web area" | "rootwebarea" => "网页",
+        "button" | "push button" | "split button" => "按钮",
+        "window" => "窗口",
+        "pane" | "client" => "窗格",
+        "hyperlink" | "link" => "链接",
+        "check box" | "check button" => "复选框",
+        "radio button" => "单选按钮",
+        "combo box" | "drop down" => "下拉框",
+        "list" => "列表",
+        "list item" => "列表项",
+        "menu" | "menu popup" => "菜单",
+        "menu bar" => "菜单栏",
+        "menu item" => "菜单项",
+        "tab" | "page tab" => "标签页",
+        "tab item" => "标签",
+        "image" | "graphic" => "图片",
+        "tree" => "树",
+        "tree item" => "树节点",
+        "table" | "data grid" => "表格",
+        "cell" | "data item" => "单元格",
+        "slider" => "滑块",
+        "scroll bar" => "滚动条",
+        "spinner" | "spin button" => "微调框",
+        "tool bar" => "工具栏",
+        "status bar" => "状态栏",
+        "title bar" => "标题栏",
+        "dialog" => "对话框",
+        "group" | "grouping" => "分组",
+        "separator" => "分隔线",
+        "tool tip" => "提示",
+        "header" => "表头",
+        "header item" => "表头项",
+        "static" | "static text" | "label" | "paragraph" | "heading" | "caption" => "文本",
+        "custom" | "element" | "unknown" => "组件",
+        _ => "组件",
+    }
+}
+
+
+fn key_zh(key: &str) -> String {
+    match key {
+        "Return" | "Enter" | "KP_Enter" => "回车".into(),
+        "BackSpace" | "Backspace" => "退格".into(),
+        "Escape" | "Esc" => "Esc".into(),
+        "space" | "Space" => "空格".into(),
+        "Delete" => "删除".into(),
+        "Tab" => "Tab".into(),
+        "Left" => "左方向键".into(),
+        "Right" => "右方向键".into(),
+        "Up" => "上方向键".into(),
+        "Down" => "下方向键".into(),
+        other => other.to_string(),
+    }
+}
+
+fn chord_zh(chord: &str) -> String {
+    chord
+        .split('+')
+        .map(key_zh)
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 fn button_label(button: MouseButton) -> &'static str {
@@ -2028,6 +2558,16 @@ mod tests {
             last_export: None,
             record_shortcut: "alt+r".into(),
             annotate_shortcut: "alt+e".into(),
+            note_shortcut: "f8".into(),
+            export_language: "zh".into(),
+            export_dir: None,
+            export_directory: String::new(),
+            speech_pause_secs: 1.4,
+            config_path: String::new(),
+            settings_error: None,
+            dom_timeout_ms: 5000,
+            capture_screenshots: true,
+            exclude_from_capture: false,
         };
         let cluster = annotation_cluster_rect(Some(button), button.center(), screen, &view);
         let (companion, field) = annotation_parts(cluster, annotation_chip_size(&view));
@@ -2043,23 +2583,31 @@ mod tests {
     }
 }
 
-fn exclude_own_windows_from_capture() {
+fn apply_capture_exclusion(exclude: bool) {
     #[cfg(windows)]
     unsafe {
         use windows::core::BOOL;
         use windows::Win32::Foundation::{HWND, LPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowThreadProcessId, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+            EnumWindows, GetWindowThreadProcessId, SetWindowDisplayAffinity,
+            WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
         };
 
-        unsafe extern "system" fn visit(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+        unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid == std::process::id() {
-                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+                let affinity = if lparam.0 != 0 {
+                    WDA_EXCLUDEFROMCAPTURE
+                } else {
+                    WDA_NONE
+                };
+                let _ = SetWindowDisplayAffinity(hwnd, affinity);
             }
             BOOL(1)
         }
-        let _ = EnumWindows(Some(visit), LPARAM(0));
+        let _ = EnumWindows(Some(visit), LPARAM(if exclude { 1 } else { 0 }));
     }
+    #[cfg(not(windows))]
+    let _ = exclude;
 }
